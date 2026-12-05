@@ -1,0 +1,616 @@
+import { bucketCount, setTelemetry, track, trackSessionOnce } from './analytics.js'
+import { createStore, load, persist, settingsAction } from './state/store.js'
+import { WorkspaceCommands } from './state/commands.js'
+import { bindGlobal } from './state/shortcuts.js'
+import { chooseDirectory, FsAccessAdapter, queryDirectory, rememberDirectory, requestDirectory, savedDirectory, supportsDisk } from './storage/fsAdapter.js'
+import { demoWorkspace } from './storage/memoryAdapter.js'
+import { basename, dirname, flatten, isPage, pathParts, prettyName } from './storage/adapter.js'
+import { displayValue } from './storage/viewConfig.js'
+import { installButton, setupPwa } from './pwa.js'
+import { announce, closeMenu, h, openMenu, report, showToast, typing } from './ui/dom.js'
+import { createSidebar } from './components/sidebar.js'
+import { topbar } from './components/topbar.js'
+import { PageView } from './components/pageView.js'
+import { sidePeek } from './components/sidePeek.js'
+import { FolderView } from './components/folderView.js'
+import { welcome } from './components/welcome.js'
+import { openPalette } from './components/commandPalette.js'
+import * as modals from './components/modals.js'
+
+const app = document.querySelector('#app')
+const store = createStore()
+const commands = new WorkspaceCommands(store)
+const state = store.getState
+const media = matchMedia('(prefers-color-scheme: dark)')
+const supported = supportsDisk()
+let remembered
+let mounting = false
+let ui
+let chromeFrame = 0
+let pendingFind
+let lastContent
+let lastPeek
+let folderView
+let pageView
+let previewView
+let folderVisible = []
+
+function theme() {
+  const { settings } = state()
+  const dark = settings.theme === 'dark' || (settings.theme === 'system' && media.matches)
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+  document.documentElement.dataset.font = settings.font
+  document.querySelector('meta[name="theme-color"]').content = dark ? '#202020' : '#f7f7f5'
+}
+theme()
+setTelemetry(state().settings.telemetry)
+media.addEventListener('change', theme)
+setupPwa()
+
+if (innerWidth < 820 && typeof load('settings', {})?.sidebarCollapsed !== 'boolean') {
+  store.setState({ settings: { ...state().settings, sidebarCollapsed: true } })
+}
+
+function settings(patch) { settingsAction(store, patch) }
+function toggleSidebar() { settings({ sidebarCollapsed: !state().settings.sidebarCollapsed }) }
+function activeFolder(path = state().activePath) { return commands.getEntry(path)?.kind === 'file' ? dirname(path) : path }
+function currentPage(target = document.activeElement) {
+  if (previewView?.element.contains(target)) return previewView
+  if (pageView?.element.contains(target)) return pageView
+  return previewView || pageView
+}
+
+const entry = path => commands.getEntry(path)
+const dispatch = command => commands.dispatch(command)
+const favorite = path => { void dispatch({ type: 'toggleFavorite', path }).catch(report) }
+const expanded = (path, force) => commands.toggleExpanded(path, force)
+
+function children(path) {
+  const entries = path ? entry(path)?.children || [] : state().tree.entries
+  return entries.filter(item => item.name !== '_view.yaml').map(item => entry(item.path)).filter(Boolean)
+}
+
+function suggestions(path, field) {
+  return [...new Set(commands.childPages(dirname(path)).map(item => displayValue(entry(item.path)?.properties?.[field])).filter(Boolean))]
+}
+
+function persistedHistory(workspace, next) {
+  const key = 'folio:history:' + workspace.id
+  try {
+    if (next) { sessionStorage.setItem(key, JSON.stringify(next)); return }
+    const value = JSON.parse(sessionStorage.getItem(key))
+    return Array.isArray(value?.stack) ? value.stack : []
+  } catch { return [] }
+}
+
+function urlRoute() {
+  const params = new URLSearchParams(location.search)
+  const valid = value => {
+    try { if (value) pathParts(value); return value || '' } catch { return '' }
+  }
+  return { path: valid(params.get('path')), peek: valid(params.get('peek')), hasPath: params.has('path') }
+}
+
+function writeRoute(intent, workspace, historyData) {
+  if (!intent || intent.intent === 'pop') return
+  const url = new URL('./', location.href)
+  if (intent.path) url.searchParams.set('path', intent.path)
+  else url.searchParams.set('path', '')
+  if (intent.peek) url.searchParams.set('peek', intent.peek)
+  if (intent.anchor) url.hash = intent.anchor
+  const next = { folio: workspace.id, index: intent.index }
+  if (intent.intent === 'push' && url.href !== location.href) history.pushState(next, '', url)
+  else history.replaceState(next, '', url)
+  persistedHistory(workspace, historyData)
+}
+
+function welcomeScreen(connecting = false, error = '') {
+  app.replaceChildren(welcome({
+    supported, remembered: remembered?.handle, connecting, error,
+    open: () => { void switchFolder().catch(report) },
+    reconnect: () => { void reconnect().catch(report) },
+    demo: () => { void enter(demoWorkspace(), false, 'demo').catch(report) },
+    install: installButton,
+    telemetry: state().settings.telemetry,
+    onTelemetry: value => settings({ telemetry: value }),
+  }))
+}
+
+async function enter(adapter, keepRoute = false, mode = adapter.kind === 'memory' ? 'demo' : 'local') {
+  const switching = Boolean(state().workspace) && !keepRoute
+  const saved = switching ? { path: '', peek: '', hasPath: false } : urlRoute()
+  mounting = true
+  try { await commands.connect(adapter) }
+  finally { mounting = false }
+  persist('last-workspace', adapter.kind)
+  const flat = flatten(state().tree.entries)
+  const fileCount = flat.filter(item => item.kind === 'file' && isPage(item.path)).length
+  const boardCount = flat.filter(item => item.kind === 'file' && item.name === '_view.yaml').length
+  trackSessionOnce(adapter.kind === 'memory' ? 'demo' : 'local', state().settings)
+  track('folio_workspace_opened', {
+    mode,
+    file_count_bucket: bucketCount(fileCount),
+    board_count_bucket: bucketCount(boardCount),
+  })
+  const root = state().tree.entries
+  const readme = root.find(item => /^readme\.md$/i.test(item.name) && item.kind === 'file')?.path
+  const path = saved.hasPath && (!saved.path || entry(saved.path)) ? saved.path : readme || ''
+  const peek = entry(saved.peek)?.kind === 'file' ? saved.peek : ''
+  const { workspace } = state()
+  if (!switching && history.state?.folio === workspace.id) {
+    const stack = persistedHistory(workspace)
+    const index = Math.min(Math.max(0, history.state.index || 0), Math.max(0, stack.length - 1))
+    store.setState({ history: { stack, index } })
+  }
+  await commands.locateRoute(path, peek, { intent: 'replace', anchor: switching ? '' : location.hash.slice(1) })
+  requestScroll(path, location.hash.slice(1), false)
+}
+
+async function flushEditors() {
+  const views = [pageView?.editor, previewView?.editor].filter(Boolean)
+  const results = await Promise.all(views.map(editor => editor.flush(true)))
+  return results.every(Boolean)
+}
+
+async function switchFolder() {
+  if (!supported) { showToast('Opening local folders requires Chromium over HTTPS or localhost.'); return }
+  if (!await flushEditors()) return
+  try {
+    const handle = await chooseDirectory()
+    const saved = await rememberDirectory(handle).catch(() => null)
+    remembered = saved || { id: crypto.randomUUID(), handle }
+    await enter(new FsAccessAdapter(handle, remembered.id))
+    if (!saved) showToast('Folder opened. Browser storage is unavailable for reconnecting.')
+  } catch (error) {
+    if (error.name === 'AbortError') return
+    if (!state().workspace) welcomeScreen(false, error.message)
+    else report(error)
+  }
+}
+
+async function reconnect() {
+  if (!remembered?.handle) return switchFolder()
+  if (!await flushEditors()) return
+  try {
+    if (await requestDirectory(remembered.handle) !== 'granted') throw new Error('Grant read and write access to reconnect this folder.')
+    if (state().workspace?.id === remembered.id) {
+      await commands.refreshTree()
+      const current = state()
+      await commands.locateRoute(current.activePath, current.peekPath, { intent: 'replace' })
+    } else await enter(new FsAccessAdapter(remembered.handle, remembered.id), true, 'reconnect')
+  } catch (error) {
+    if (!state().workspace) welcomeScreen(false, error.message)
+    else report(error)
+  }
+}
+
+async function start() {
+  if (load('last-workspace', '') === 'memory') { await enter(demoWorkspace(), true); return }
+  welcomeScreen(supported)
+  if (!supported) return
+  try {
+    remembered = await savedDirectory()
+    if (remembered?.handle && await queryDirectory(remembered.handle) === 'granted') {
+      await enter(new FsAccessAdapter(remembered.handle, remembered.id), true, 'reconnect')
+      return
+    }
+    welcomeScreen()
+  } catch { welcomeScreen() }
+}
+
+async function navigate(path, asPeek = false, anchor = '', search = false, peekSource = '') {
+  try {
+    if (!await flushEditors()) return false
+    if (!entry(path)) throw new Error('That page or folder is no longer in the workspace.')
+    const preview = asPeek && isPage(path) && entry(path)?.kind === 'file'
+    if (preview) {
+      await dispatch({ type: 'openPeek', path, options: { anchor } })
+      if (peekSource) track('folio_side_peek_opened', { source: peekSource })
+    } else await dispatch({ type: 'openPath', path, options: { anchor: search ? '' : anchor } })
+    if (!preview && innerWidth < 820 && !state().settings.sidebarCollapsed) settings({ sidebarCollapsed: true })
+    if (anchor) requestScroll(path, anchor, search)
+    return true
+  } catch (error) { report(error); return false }
+}
+
+function requestScroll(path, value, search) {
+  if (!value) return
+  pendingFind = { path, value, search }
+  scrollPending()
+}
+
+function scrollPending() {
+  if (!pendingFind) return
+  const { path, value, search } = pendingFind
+  const view = [previewView, pageView].find(view => view?.path === path && view.doc && !view.doc.error)
+  if (!view) return
+  pendingFind = null
+  requestAnimationFrame(() => view.scrollTo(value, search))
+}
+
+async function closePeek() {
+  if (state().peekPath && await flushEditors()) await dispatch({ type: 'closePeek' })
+}
+
+async function go(step) {
+  const { stack, index } = state().history
+  if (!stack[index + step] || !await flushEditors()) return
+  history.go(step)
+}
+
+window.addEventListener('popstate', () => {
+  if (!state().workspace) return
+  void (async () => {
+    // Browser history can move before we receive the event; preserve a
+    // conflicted editor by restoring its address without replacing its DOM.
+    if (!await flushEditors()) {
+      const current = state()
+      writeRoute({ path: current.activePath, peek: current.peekPath, index: current.history.index, intent: 'replace' }, current.workspace, current.history)
+      return
+    }
+    const { path, peek } = urlRoute()
+    await commands.locateRoute(entry(path) ? path : '', entry(peek)?.kind === 'file' ? peek : '', { intent: 'pop', index: history.state?.index })
+    requestScroll(path, location.hash.slice(1), false)
+  })().catch(report)
+})
+
+window.addEventListener('beforeunload', event => {
+  if ([pageView, previewView].some(view => view?.editor.dirty)) {
+    void flushEditors()
+    event.preventDefault()
+    event.returnValue = ''
+  }
+})
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    for (const view of [pageView, previewView]) if (view?.editor.dirty) void view.editor.flush(false)
+  }
+})
+
+function newPage(folder = activeFolder(), trigger) {
+  modals.nameDialog('New Page', 'Page title', '', async title => {
+    if (!await flushEditors()) throw new Error('Resolve the open edit before creating a page.')
+    const path = await dispatch({ type: 'createPage', folder, title })
+    await navigate(path)
+    announce('Page created')
+  }, trigger, 'Create page')
+}
+
+function newFolder(folder = activeFolder(), trigger) {
+  modals.nameDialog('New Folder', 'Folder name', '', async name => {
+    const path = await dispatch({ type: 'createFolder', folder, name })
+    expanded(folder, true)
+    await navigate(path)
+  }, trigger, 'Create folder')
+}
+
+function newBoard(folder = activeFolder(), trigger) {
+  modals.newBoard(folder, { createBoard: async (folder, title, icon, group, columns) => {
+    if (!await flushEditors()) throw new Error('Resolve the open edit before creating a board.')
+    const path = await dispatch({ type: 'createBoard', folder, title, icon, group, columns })
+    track('folio_view_used', { view: 'board', action: 'board_created' })
+    await navigate(path)
+    announce('Board created')
+  } }, trigger)
+}
+
+async function addBoard(path, trigger) {
+  await commands.primeFolder(path)
+  const pages = await commands.inspectFolder(path)
+  modals.addBoardView(path, pages, async (path, group, columns) => {
+    await dispatch({ type: 'addBoardView', path, group, columns })
+    track('folio_view_used', { view: 'board', action: 'board_added' })
+    announce('Board view added')
+  }, trigger)
+}
+
+function removeBoard(path) {
+  modals.confirmDelete('Remove Board View', 'This removes the folder’s view configuration. Its pages stay in place.', async () => {
+    await dispatch({ type: 'removeBoardView', path })
+    announce('Board view removed')
+  }, undefined, 'Remove view')
+}
+
+function pickIcon(path, folder, existing, trigger) {
+  modals.iconPicker({ existing, trigger, save: icon => dispatch({ type: 'setIcon', path, folder, icon }) })
+}
+
+function deleteEntry(path, folder, trigger) {
+  modals.confirmDelete(folder ? 'Delete folder' : 'Delete page',
+    folder ? `Delete “${basename(path)}” and its contents from this workspace?` : `Delete “${entry(path)?.title || basename(path)}” from this workspace?`,
+    async () => {
+      if (!await flushEditors()) throw new Error('Resolve the open edit before deleting this entry.')
+      await dispatch({ type: 'deleteEntry', path, folder })
+      announce(folder ? 'Folder deleted' : 'Page deleted')
+    }, trigger)
+}
+
+async function rename(path, name, folder) {
+  if (!await flushEditors()) throw new Error('Resolve the open edit before renaming this entry.')
+  const to = await dispatch({ type: 'renameEntry', path, name, folder })
+  announce('Renamed to ' + basename(to))
+  return to
+}
+
+async function move(path, to) {
+  if (!await flushEditors()) throw new Error('Resolve the open edit before moving this entry.')
+  return dispatch({ type: 'moveEntry', path, to })
+}
+
+async function duplicate(path) {
+  if (!await flushEditors()) return
+  await navigate(await dispatch({ type: 'duplicatePage', path }))
+}
+
+async function copyRelative(path) {
+  await navigator.clipboard.writeText('./' + path)
+  showToast('Copied relative path')
+}
+
+function menu(path, folder, renameHere = ui?.sidebar.rename) {
+  const item = entry(path)
+  if (!item) return []
+  const fav = state().tree.favorites.includes(path)
+  const shared = [
+    { label: 'Set Icon…', run: () => pickIcon(path, folder, item.icon) },
+    path ? { label: fav ? 'Remove Favorite' : 'Add Favorite', run: () => favorite(path) } : null,
+    path ? { label: 'Rename', hint: 'F2', run: () => { if (state().settings.sidebarCollapsed) toggleSidebar(); renameHere(path) } } : null,
+    path ? { label: 'Copy Relative Path', run: () => copyRelative(path) } : null,
+  ]
+  return folder ? [
+    { label: 'New Page', run: () => newPage(path) },
+    { label: 'New Board…', run: () => newBoard(path) },
+    { label: 'New Subfolder', run: () => newFolder(path) },
+    item.config?.enabled ? { label: 'Remove Board View', run: () => removeBoard(path) }
+      : { label: 'Add Board View', run: () => addBoard(path) },
+    ...shared, path ? { label: 'Delete', danger: true, run: () => deleteEntry(path, true) } : null,
+  ] : [
+    { label: 'Open', run: () => navigate(path) },
+    { label: 'Open in Side Peek', run: () => navigate(path, true, '', false, 'sidebar') },
+    ...shared, { label: 'Duplicate', run: () => duplicate(path) },
+    { label: 'Delete', danger: true, run: () => deleteEntry(path, false) },
+  ]
+}
+
+function pageMenu(path, peek = false) {
+  if (entry(path)?.kind !== 'file') return menu(path, true)
+  const view = peek ? previewView : pageView
+  return [
+    { label: 'Copy Page as Markdown', run: () => view?.editor.copy() },
+    { label: view?.editor.session?.rawMode ? 'Return to Live Blocks' : 'Edit Raw Markdown', run: () => view?.editor.toggleRaw() },
+    { label: state().settings.width === 'wide' ? 'Page Width: Standard' : 'Page Width: Wide', run: () =>
+      settings({ width: state().settings.width === 'wide' ? 'standard' : 'wide' }) },
+    ...menu(path, false).filter(action => action && action.label !== 'Open' && (!peek || action.label !== 'Open in Side Peek')),
+  ]
+}
+
+function openSettings() { modals.settingsDialog(state(), { settings, switchFolder, reconnect }) }
+function openShortcuts() { modals.shortcutsDialog() }
+function palette(kind) {
+  if (!state().workspace) return false
+  track('folio_search_used', {
+    kind: kind === 'quick' ? 'quick_switcher' : kind === 'commands' ? 'command_palette' : 'full_text',
+  })
+  openPalette(kind, {
+    docs: () => commands.docs(), entries: () => flatten(state().tree.entries).filter(item => item.name !== '_view.yaml').map(item => entry(item.path)),
+    entry, recent: () => state().recent, busy: () => state().indexBusy, hints: () => state().settings.shortcutHints, pretty: prettyName,
+    open: path => navigate(path), find: (path, query) => navigate(path, false, query, true),
+    subscribe: listen => store.subscribe((next, previous) => {
+      if (next.metadata !== previous.metadata || next.indexBusy !== previous.indexBusy || next.tree !== previous.tree) listen()
+    }),
+    commands: () => [
+      { name: 'New Page', icon: 'plus', shortcut: 'newPage', run: () => newPage() },
+      { name: 'New Board…', icon: 'board', run: () => newBoard() },
+      { name: 'New Folder', icon: 'folder', run: () => newFolder() },
+      { name: 'Toggle Dark Mode', icon: 'sun', run: () => settings({ theme: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark' }) },
+      { name: 'Settings', icon: 'settings', shortcut: 'settings', run: openSettings },
+      { name: 'Switch Folder', icon: 'swap', run: switchFolder },
+      { name: 'Keyboard Shortcuts', icon: 'help', shortcut: 'shortcuts', run: openShortcuts },
+      { name: 'Full-Text Search', icon: 'search', shortcut: 'search', run: () => palette('search') },
+      { name: 'Toggle Sidebar', icon: 'panel', shortcut: 'sidebar', run: toggleSidebar },
+      ...(pageView || previewView ? [
+        { name: 'Raw Markdown', icon: 'file', shortcut: 'raw', run: () => currentPage()?.editor.toggleRaw() },
+        { name: 'Copy Page as Markdown', icon: 'copy', run: () => currentPage()?.editor.copy() },
+      ] : []),
+    ],
+  })
+}
+
+function editorActions(surface = 'page') {
+  return {
+    surface, dispatch,
+    navigate: (path, asPeek = false, anchor = '', search = false) => navigate(path, asPeek, anchor, search, asPeek ? 'link' : ''),
+    editState: (path, index, conflict) => commands.setEditState(path, index, conflict),
+    image: path => commands.image(path), pickIcon, suggestions, menu: openMenu,
+    addProperty: (doc, trigger) => modals.addProperty(doc, (key, value) =>
+      dispatch({ type: 'patchProperty', path: doc.path, key, value, expected: undefined }), trigger),
+  }
+}
+
+function folderActions() {
+  return {
+    dispatch, entry, children, pretty: prettyName, pickIcon,
+    navigate, peek: (path, source = 'board') => navigate(path, true, '', false, source), addBoard: (path, trigger) => { void addBoard(path, trigger).catch(report) },
+    newPage, nameDialog: modals.nameDialog, filter: modals.filterDialog, fields: modals.fieldDialog, suggestions,
+    visible: paths => {
+      folderVisible = paths
+      scheduledChrome()
+      refreshWatch()
+    },
+  }
+}
+
+function mount(workspace) {
+  pageView?.forget()
+  previewView?.forget()
+  lastContent = lastPeek = pageView = previewView = folderView = null
+  folderVisible = []
+  const toolbar = h('header', { class: 'topbar' })
+  const sidebar = createSidebar({
+    entry, pretty: prettyName, folder: activeFolder, settings, install: installButton, quick: () => palette('quick'),
+    openSettings, shortcuts: openShortcuts, switchFolder, reconnect: () => { void reconnect() },
+    navigate, peek: path => navigate(path, true, '', false, 'sidebar'), rename, move, expand: expanded,
+    newPage, newFolder, newBoard, delete: deleteEntry, menu,
+    collapseAll: () => commands.folderPreferences({ expandedFolders: new Set() }),
+  })
+  const main = h('main', { class: 'content-scroll', tabindex: '0', 'aria-label': 'Workspace content' })
+  const peek = sidePeek({ state, settings, pageMenu, favorite, navigate, peek: path => navigate(path, true), close: () => { void closePeek().catch(report) } })
+  const backdrop = h('button', { class: 'sidebar-backdrop', type: 'button', tabindex: '-1', 'aria-label': 'Close sidebar', onClick: toggleSidebar })
+  const shell = h('div', { class: 'workspace-shell' }, sidebar.node, backdrop,
+    h('div', { class: 'main-column' }, toolbar, h('div', { class: 'content-layout' }, main, peek.root)))
+  ui = { id: workspace.id, shell, sidebar, toolbar, main, peek }
+  app.replaceChildren(shell)
+}
+
+function layout() {
+  const current = state()
+  const { workspace, activePath, peekPath, settings } = current
+  if (!workspace || mounting) return
+  if (!ui || ui.id !== workspace.id) mount(workspace)
+  ui.shell.classList.toggle('sidebar-closed', settings.sidebarCollapsed)
+  ui.shell.style.setProperty('--sidebar-width', settings.sidebarWidth + 'px')
+  if (settings.peekWidth) ui.shell.style.setProperty('--peek-width', settings.peekWidth + 'px')
+  else ui.shell.style.removeProperty('--peek-width')
+  const mainFile = entry(activePath)?.kind === 'file'
+  const mainKey = (mainFile ? 'file:' : 'folder:') + activePath
+  if (lastContent !== mainKey) {
+    pageView?.forget()
+    pageView = folderView = null
+    folderVisible = []
+    if (mainFile) {
+      pageView = new PageView(activePath, editorActions('page'))
+      ui.main.replaceChildren(pageView.element)
+    } else {
+      folderView = new FolderView(activePath, folderActions())
+      ui.main.replaceChildren(folderView.element)
+      folderView.update()
+      const viewConfig = entry(activePath)?.config
+      if (viewConfig?.enabled) track('folio_view_used', { view: viewConfig.view || 'board', action: 'open' })
+    }
+    ui.main.scrollTop = 0
+    lastContent = mainKey
+  }
+  if (lastPeek !== peekPath) {
+    previewView?.forget()
+    previewView = peekPath ? new PageView(peekPath, editorActions('side_peek')) : null
+    ui.peek.scroll.replaceChildren(...(previewView ? [previewView.element] : []))
+    ui.peek.scroll.scrollTop = 0
+    lastPeek = peekPath
+    ui.peek.root.hidden = !peekPath
+  }
+  pageView?.update(current.openDocuments.get(activePath), settings.width)
+  previewView?.update(current.openDocuments.get(peekPath), settings.width)
+  refreshWatch()
+  scrollPending()
+}
+
+function refreshWatch() {
+  const { activePath, peekPath } = state()
+  const folder = folderView ? (activePath ? activePath + '/' : '') + '_view.yaml' : ''
+  const view = ui?.main
+  const onscreen = view ? [...view.querySelectorAll('.board-card .card-main, .entry-button')].filter(item => {
+    const rect = item.getBoundingClientRect()
+    const container = view.getBoundingClientRect()
+    return rect.bottom >= container.top && rect.top <= container.bottom && rect.right >= container.left && rect.left <= container.right
+  }) : []
+  const visible = onscreen.map(item => item.dataset.path).filter(Boolean)
+  commands.watch([...new Set([isPage(activePath) ? activePath : '', peekPath, folder, ...visible])])
+}
+
+let previousChrome
+let previousFolder
+function scheduledChrome() {
+  if (chromeFrame) return
+  chromeFrame = requestAnimationFrame(() => {
+    chromeFrame = 0
+    if (!state().workspace || !ui || mounting) return
+    const current = state()
+    const prior = previousChrome
+    ui.sidebar.update(current, prior)
+    if (!prior || prior.activePath !== current.activePath || prior.settings !== current.settings ||
+      prior.history !== current.history || prior.tree.favorites !== current.tree.favorites ||
+      prior.metadata.get(current.activePath) !== current.metadata.get(current.activePath)) {
+      const previousLabel = ui.toolbar.contains(document.activeElement) && document.activeElement.getAttribute('aria-label')
+      ui.toolbar.replaceChildren(...topbar(current, { entry, history: step => { void go(step) }, navigate,
+        favorite, toggleSidebar, pageMenu }))
+      if (previousLabel) [...ui.toolbar.querySelectorAll('[aria-label]')].find(item => item.getAttribute('aria-label') === previousLabel)?.focus({ preventScroll: true })
+    }
+    ui.peek.update(current.peekPath, current, folderVisible.length ? folderVisible : commands.childPages(dirname(current.peekPath)).map(item => item.path))
+    previousChrome = current
+    if (folderView && (!previousFolder || previousFolder.view !== folderView ||
+      previousFolder.metadata !== current.metadata || previousFolder.entries !== current.tree.entries)) {
+      previousFolder = { view: folderView, metadata: current.metadata, entries: current.tree.entries }
+      folderView.update()
+    }
+  })
+}
+
+store.subscribe((next, previous) => {
+  if (next.settings !== previous.settings) {
+    theme()
+    if (next.settings.telemetry !== previous.settings.telemetry) {
+      setTelemetry(next.settings.telemetry)
+      if (next.settings.telemetry && next.workspace) {
+        trackSessionOnce(next.workspace.kind === 'memory' ? 'demo' : 'local', next.settings)
+      }
+    }
+  }
+  if (mounting || !next.workspace) return
+  if (!ui || ui.id !== next.workspace.id || next.activePath !== previous.activePath || next.peekPath !== previous.peekPath
+    || next.openDocuments !== previous.openDocuments || next.settings !== previous.settings || next.locationIntent !== previous.locationIntent) layout()
+  if (next.locationIntent !== previous.locationIntent) writeRoute(next.locationIntent, next.workspace, next.history)
+  scheduledChrome()
+})
+
+function focusCanvas() {
+  if (!ui) return false
+  const view = previewView || pageView
+  ;(view?.editor.element || ui.main).focus({ preventScroll: true })
+}
+
+function stepFocused(direction) {
+  if (!state().settings.vimNav || !ui) return false
+  const container = previewView ? ui.peek.scroll : ui.main
+  const items = [...container.querySelectorAll('[data-item]')].filter(item => item.getClientRects().length)
+  const index = items.indexOf(document.activeElement)
+  const next = items[Math.max(0, Math.min(items.length - 1, index < 0 ? 0 : index + direction))]
+  next?.focus()
+}
+
+bindGlobal({
+  quick: () => palette('quick'), palette: () => palette('commands'), search: () => palette('search'),
+  sidebar: () => ui ? toggleSidebar() : false,
+  focusSidebar: () => {
+    if (!ui) return false
+    if (state().settings.sidebarCollapsed) toggleSidebar()
+    ui.sidebar.focus()
+  },
+  focusCanvas, settings: openSettings, shortcuts: openShortcuts,
+  newPage: () => ui ? newPage() : false,
+  back: () => ui ? void go(-1) : false,
+  forward: () => ui ? void go(1) : false,
+  raw: event => {
+    const view = currentPage(event.target)
+    if (!view) return false
+    void view.editor.toggleRaw().catch(report)
+  },
+  stepDown: () => stepFocused(1), stepUp: () => stepFocused(-1),
+  escape: () => {
+    if (document.querySelector('dialog[open]')) return false
+    if (currentPage()?.editor.escape() || closeMenu()) return true
+    if (state().peekPath) { void closePeek().catch(report); return true }
+    return false
+  },
+})
+
+document.addEventListener('keydown', event => {
+  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'a' || typing(event.target)
+    || event.defaultPrevented || document.querySelector('dialog[open]')) return
+  const owner = previewView?.element.contains(event.target) ? previewView : pageView
+  if (owner?.doc && !owner.editor.session && !event.target.closest?.('nav,button')) {
+    event.preventDefault()
+    owner.editor.selectPage()
+  }
+})
+
+void start().catch(error => welcomeScreen(false, error.message))
