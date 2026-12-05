@@ -24,7 +24,7 @@ export function topbar(state, actions) {
     bread,
     activePath ? iconButton('star', favorite ? 'Remove favorite' : 'Add favorite', () => actions.favorite(activePath),
       { class: favorite ? 'starred' : '', 'aria-pressed': String(favorite) }) : null,
-    iconButton('more', actions.entry(activePath)?.kind === 'file' ? 'Page menu' : 'Folder menu',
+    iconButton('more', actions.entry(activePath)?.kind === 'file' || actions.entry(activePath)?.bundle ? 'Page menu' : 'Folder menu',
       event => openMenu(event.currentTarget, actions.pageMenu(activePath))),
     actions.outline ? iconButton('list', 'Outline', actions.outline, {
       class: 'outline-toggle', title: tooltip('Outline', 'outline', settings),

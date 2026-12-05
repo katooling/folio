@@ -11,6 +11,7 @@ A quiet, zero-dependency local Markdown workspace and offline PWA. Click any blo
 ## Features
 
 - **Local-first & lossless** — Opens any folder via the browser File System Access API (or explore immediately with the built-in Interactive Demo). Surgical line-level patching preserves untouched lines and frontmatter byte-for-byte.
+- **Nested pages** — Use a page’s **+** to add a subpage, or drop a sidebar item onto a page to nest it. Folio keeps leaf pages as `.md` files and stores parents as portable `folder/index.md` page bundles. Use **Write page** to turn a plain folder into a page; Board folders stay Boards.
 - **Live per-block editing** — Click any paragraph, heading, list, code block, or table to edit in place with `/` slash commands, drag-reorder, 1-click checkboxes, and a `Cmd/Ctrl+Shift+M` raw Markdown hatch.
 - **Dual-format clipboard** — Copy selections or full pages as both exact Markdown (`text/plain`, excluding frontmatter) and clean semantic HTML (`text/html`). Paste rich HTML to convert cleanly to Markdown, or paste a URL over selected text to wrap it as a link.
 - **Board, Table & List views** — Turn any folder into a drag-and-drop Kanban board, sortable table, or compact list backed by `_view.yaml`, with URL-bound Side Peek (`?peek=`).

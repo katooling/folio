@@ -1,12 +1,12 @@
 import { announce, report } from '../ui/dom.js'
-import { basename, checkedImage, dirname, entryName, flatten, isMissing, isPage, isWithin, join, pathParts, prettyName, slug } from '../storage/adapter.js'
+import { basename, canPromote, checkedImage, dirname, entryName, flatten, folderForPage, indexPath, isBundleIndex, isMissing, isPage, isWithin, join, pathParts, prettyName, slug } from '../storage/adapter.js'
 import { parseViewConfig, patchView, presets, serializeView, tint, viewPath } from '../storage/viewConfig.js'
 import { absoluteRange, insertBlock, parseBlocks, reorderBlocks, replaceRange } from '../markdown/blocks.js'
 import { toggleCheckbox } from '../markdown/checkbox.js'
 import { findInsertion, rebaseRange } from '../markdown/edits.js'
 import { parseFrontmatter, patchFrontmatter } from '../markdown/frontmatter.js'
 import { lineEnding, restoreEndings } from '../markdown/lines.js'
-import { createWikilinkResolver, extractLinks, linkReferences } from '../markdown/links.js'
+import { createWikilinkResolver, extractLinks, linkReferences, shiftRelativeLinks } from '../markdown/links.js'
 import { load, persist } from './store.js'
 
 export function derive(snapshot) {
@@ -16,9 +16,10 @@ export function derive(snapshot) {
   const first = blocks[0]
   const h1 = first?.type === 'heading' && first.meta.level === 1 ? first : undefined
   const explicit = frontmatter.values.title
+  const named = typeof explicit === 'string' && Boolean(explicit.trim())
   return {
     path: snapshot.path, raw, mtime: snapshot.lastModified, frontmatter, blocks, h1,
-    title: typeof explicit === 'string' && explicit.trim() ? explicit : h1?.meta.label || prettyName(snapshot.path),
+    title: named ? explicit : h1?.meta.label || prettyName(snapshot.path), named: named || Boolean(h1?.meta.label),
     icon: typeof frontmatter.values.icon === 'string' ? frontmatter.values.icon : '',
     properties: frontmatter.values, dirtyBlockIndex: null, conflict: null,
   }
@@ -54,19 +55,57 @@ export class WorkspaceCommands {
 
   constructor(store) { this.#store = store }
   get state() { return this.#store.getState() }
+  #bundleIndex(path) {
+    const folder = this.#entries.get(path)
+    if (folder?.kind !== 'directory') return undefined
+    const view = viewPath(path)
+    const config = this.#index.get(view)?.config
+    // If a view file is present, wait until it is read before hiding anything.
+    if (this.#entries.has(view) && (!config || config.enabled)) return undefined
+    const exact = indexPath(path)
+    if (this.#entries.get(exact)?.kind === 'file') return exact
+    return folder.children.find(item => item.kind === 'file' && isBundleIndex(item.path))?.path
+  }
+
+  route(path) {
+    if (!path) return ''
+    if (isBundleIndex(path)) {
+      const index = this.#bundleIndex(dirname(path))
+      if (index && (path === index || !this.#entries.has(path))) return dirname(path)
+    }
+    if (isPage(path) && !this.#entries.has(path) && this.#bundleIndex(folderForPage(path))) return folderForPage(path)
+    return path
+  }
+
+  bundlePagePath(path) {
+    const item = this.#entries.get(path)
+    return item?.kind === 'file' && isPage(path) ? path : this.#bundleIndex(path)
+  }
+
   getEntry(path) {
     if (!path) return { path: '', name: this.state.workspace?.name || 'Workspace', kind: 'directory', ...this.state.metadata.get('') }
     const entry = this.#entries.get(path)
+    const index = this.#bundleIndex(path)
+    if (index) {
+      const details = this.state.metadata.get(index)
+      return { ...entry, bundle: true, ...details, title: details?.named ? details.title : prettyName(path),
+        children: entry.children.filter(child => child.path !== index), canFlatten: entry.count === 1 }
+    }
     return entry && { ...entry, ...this.state.metadata.get(path) }
   }
-  docs() { return [...this.#index.values()] }
-  childPages(folder) { return (folder ? this.#entries.get(folder)?.children || [] : this.state.tree.entries).filter(entry => isPage(entry.path) && entry.kind === 'file') }
+  docs() { return [...this.#index.values()].filter(doc => doc.path && this.#entries.has(doc.path)).map(doc => {
+    const path = this.route(doc.path)
+    return path === doc.path ? doc : { ...doc, path, title: this.getEntry(path).title, bundle: true }
+  }) }
+  childPages(folder) {
+    return (folder ? this.getEntry(folder)?.children || [] : this.state.tree.entries).filter(entry => isPage(entry.path) && entry.kind === 'file')
+  }
   image(path) { return this.#adapter.readBlob(path) }
   parsed(path) { return this.#index.get(path) }
   resolveWiki(target, from) { return this.#resolveWiki(target, from) }
   backlinksOf(path) {
-    return [...(this.#incoming.get(path) || [])].flatMap(([from, snippet]) => {
-      const entry = this.getEntry(from)
+    return [...(this.#incoming.get(this.route(path)) || [])].flatMap(([from, snippet]) => {
+      const entry = this.getEntry(this.route(from))
       return entry ? [{ ...entry, snippet }] : []
     }).sort((a, b) => (a.title || a.name).localeCompare(b.title || b.name) || a.path.localeCompare(b.path))
   }
@@ -110,21 +149,34 @@ export class WorkspaceCommands {
     if (!adapter) return
     const version = ++this.#treeVersion
     const entries = initialEntries || await adapter.listTree()
+    const byPath = new Map(flatten(entries).map(entry => [entry.path, entry]))
+    const unresolved = [...byPath.keys()].filter(path => basename(path) === '_view.yaml' && !this.#index.has(path) &&
+      byPath.get(dirname(path))?.children.some(item => item.kind === 'file' && isBundleIndex(item.path)))
+    const views = await Promise.allSettled(unresolved.map(path => adapter.readFile(path)))
     if (adapter !== this.#adapter || version !== this.#treeVersion) return
     const priorEntries = this.#entries
-    this.#entries = new Map(flatten(entries).map(entry => [entry.path, entry]))
+    const current = [...new Set([this.state.activePath, this.state.peekPath].filter(Boolean))]
+    const openFiles = current.map(path => this.bundlePagePath(path))
+    this.#entries = byPath
     const isMarkdown = item => item.kind === 'file' && isPage(item.path)
-    const changed = [...this.#entries.values()].some(item => isMarkdown(item) && priorEntries.get(item.path)?.kind !== 'file')
-      || [...priorEntries.values()].some(item => isMarkdown(item) && this.#entries.get(item.path)?.kind !== 'file')
+    const isIndexed = item => isMarkdown(item) || basename(item.path) === '_view.yaml'
+    const changed = [...byPath.values()].some(item => isIndexed(item) && priorEntries.get(item.path)?.kind !== 'file')
+      || [...priorEntries.values()].some(item => isIndexed(item) && byPath.get(item.path)?.kind !== 'file')
     const metadata = new Map(this.state.metadata)
     for (const path of metadata.keys()) {
       if (path && !this.#entries.has(path)) { metadata.delete(path); this.#index.delete(path) }
+      else if (metadata.get(path)?.config && !byPath.has(viewPath(path))) metadata.delete(path)
     }
     for (const path of this.#index.keys()) if (!this.#entries.has(path)) this.#index.delete(path)
     for (const path of this.#references.keys()) if (!this.#entries.has(path)) this.#references.delete(path)
     if (changed) this.#refreshLinks(true)
     this.#store.setState({ metadata, tree: { ...this.state.tree, entries } })
+    for (const result of views) if (result.status === 'fulfilled' && !this.#index.has(result.value.path)) this.#publish(result.value)
     this.#enqueue([...this.#entries.values()].filter(entry => entry.kind === 'file' && !this.#index.has(entry.path)).map(entry => entry.path))
+    for (const [i, path] of current.entries()) {
+      const file = this.bundlePagePath(path)
+      if (file && file !== openFiles[i]) void this.#loadOpen(file)
+    }
   }
 
   async primeFolder(folder) {
@@ -169,8 +221,11 @@ export class WorkspaceCommands {
   async locateRoute(path, peek = '', { intent = 'push', index, anchor = '' } = {}) {
     pathParts(path, true)
     if (peek) pathParts(peek)
+    const requested = { path, peek }
+    path = this.route(path)
+    peek = this.route(peek)
     if (path && !this.#entries.has(path)) throw new Error('That page or folder is no longer in the workspace.')
-    if (peek && this.#entries.get(peek)?.kind !== 'file') throw new Error('That page is no longer in the workspace.')
+    if (peek && !this.bundlePagePath(peek)) throw new Error('That page is no longer in the workspace.')
     const { activePath, peekPath, recent } = this.state
     const nextRecent = path && path !== recent[0] ? [path, ...recent.filter(other => other !== path)].slice(0, 20) : recent
     if (nextRecent !== recent) persist(workspaceKey(this.state.workspace.id, 'recent'), nextRecent)
@@ -181,16 +236,19 @@ export class WorkspaceCommands {
     const route = { path, peek }
     const old = this.state.history
     if (intent === 'push' && path === activePath && peek === peekPath) intent = 'replace'
-    const target = intent === 'pop' ? Math.max(0, index || 0) : intent === 'push' && old.stack.length ? old.index + 1 : old.index
+    const target = intent === 'pop' || Number.isInteger(index) ? Math.max(0, index || 0)
+      : intent === 'push' && old.stack.length ? old.index + 1 : old.index
     const stack = intent === 'push' ? old.stack.slice(0, target + 1) : old.stack.slice()
     stack[target] = route
     this.#store.setState({
       activePath: path, peekPath: peek, history: { stack, index: target }, recent: nextRecent,
-      locationIntent: { ...route, intent, index: target, anchor },
+      locationIntent: { ...route, intent: intent === 'pop' && (path !== requested.path || peek !== requested.peek) ? 'replace' : intent, index: target, anchor },
     })
-    const files = [path, peek].filter(item => this.#entries.get(item)?.kind === 'file')
-    await Promise.all(files.map(item => this.#loadOpen(item)))
-    if (this.#entries.get(path)?.kind === 'directory' || !path) await this.primeFolder(path)
+    const files = new Set([path, peek].map(item => this.bundlePagePath(item)).filter(Boolean))
+    await Promise.all([...files].map(item => this.#loadOpen(item)))
+    for (const route of new Set([path, peek])) {
+      if (this.#entries.get(route)?.kind === 'directory' || (!route && route === path)) await this.primeFolder(route)
+    }
   }
 
   async openPath(path, options) { return this.locateRoute(path, '', options) }
@@ -257,9 +315,30 @@ export class WorkspaceCommands {
       case 'removeBoardView': {
         await this.#adapter.deleteEntry(viewPath(path))
         this.#forget(viewPath(path))
-        return this.refreshTree()
+        await this.refreshTree()
+        if (this.#bundleIndex(path) && this.state.activePath === path) await this.#loadOpen(this.#bundleIndex(path))
+        return
       }
       case 'createPage': return this.#createPage(command.folder, command.title, command.properties)
+      case 'promoteToBundle': return this.#promoteToBundle(path)
+      case 'createSubpage': {
+        if (!command.title.trim()) throw new Error('Enter a page title.')
+        const folder = this.#bundleIndex(path) ? path : await this.#promoteToBundle(path)
+        this.toggleExpanded(folder, true)
+        return this.#createPage(folder, command.title)
+      }
+      case 'nestEntry': {
+        const target = command.target
+        if (!this.#entries.has(path) || !canPromote(target)) throw new Error('Choose a page that can hold subpages.')
+        const folder = folderForPage(target)
+        const to = join(folder, basename(path))
+        if (isWithin(target, path) || isWithin(folder, path) || dirname(path) === folder || this.#entries.has(to)
+          || isBundleIndex(to)) throw new Error('That entry cannot be nested under this page.')
+        await this.#promoteToBundle(target)
+        return this.#rename(path, to)
+      }
+      case 'writeFolderPage': return this.#writeFolderPage(path)
+      case 'flattenBundle': return this.#flattenBundle(path)
       case 'duplicatePage': {
         const disk = await this.#adapter.readFile(path)
         const title = derive(disk).title + ' copy'
@@ -362,11 +441,15 @@ export class WorkspaceCommands {
 
   async #updateView(folder, changes, create = false) {
     const path = viewPath(folder)
+    const bundle = this.#bundleIndex(folder)
     try { await this.#patch(path, raw => ({ raw: patchView(raw, changes) })) }
     catch (error) {
       if (!create || !isMissing(error)) throw error
       this.#publish(await this.#adapter.createFile(path, serializeView(changes)))
       await this.refreshTree()
+    }
+    if (bundle && !this.#bundleIndex(folder) && this.state.peekPath === folder) {
+      await this.locateRoute(this.state.activePath, bundle, { intent: 'replace' })
     }
   }
 
@@ -376,6 +459,7 @@ export class WorkspaceCommands {
     const content = raw ?? patchFrontmatter('', { ...properties, title: title.trim() })
     for (let suffix = 1; suffix <= 10000; suffix++) {
       const path = join(folder, root + (suffix === 1 ? '' : '-' + suffix) + '.md')
+      if (isBundleIndex(path) && !this.getEntry(folder)?.config?.enabled) continue
       try {
         this.#publish(await this.#adapter.createFile(path, content))
         await this.refreshTree()
@@ -403,16 +487,94 @@ export class WorkspaceCommands {
     if (from === to) return to
     await this.#adapter.moveEntry(from, to)
     const remap = path => isWithin(path, from) ? to + path.slice(from.length) : path
+    await this.#remapRoutes(remap)
+    return to
+  }
+
+  async #promoteToBundle(path) {
+    if (!canPromote(path) || this.#entries.get(path)?.kind !== 'file') throw new Error('This page cannot be promoted. Root README.md and index.md stay at the workspace root.')
+    const folder = folderForPage(path)
+    const dest = indexPath(folder)
+    const disk = await this.#adapter.readFile(path)
+    const tree = new Map(flatten(await this.#adapter.listTree()).map(item => [item.path, item]))
+    const existing = tree.get(folder)
+    if (existing?.children?.some(item => isBundleIndex(item.path))) throw new Error('A bundle page already exists at ' + dest)
+    if (existing && existing.kind !== 'directory') throw new Error('A file already occupies ' + folder)
+    if (tree.has(viewPath(folder))) {
+      const view = await this.#adapter.readFile(viewPath(folder))
+      if (parseViewConfig(view.content).enabled) throw new Error('A board already uses ' + folder + '. Move or rename this page first.')
+    }
+    const original = derive(disk)
+    const content = shiftRelativeLinks(original, true)
+    if (!existing) await this.#adapter.createDirectory(folder)
+    let saved
+    try { saved = await this.#adapter.createFile(dest, content) }
+    catch (error) {
+      if (!existing) await this.#adapter.deleteEntry(folder).catch(() => {})
+      if (error.name === 'InvalidModificationError') throw new Error('A bundle page already exists at ' + dest)
+      throw error
+    }
+    try { await this.#finishConversion(saved, path, { expectedRaw: disk.content }) }
+    catch (error) {
+      if (!existing) await this.#adapter.deleteEntry(folder).catch(() => {})
+      throw error
+    }
+    await this.#remapRoutes(value => value === path ? folder : value, folder)
+    return folder
+  }
+
+  async #writeFolderPage(folder) {
+    const item = flatten(await this.#adapter.listTree()).find(entry => entry.path === folder)
+    if (!folder || item?.kind !== 'directory' || item.bundle || item.children.some(child => child.name === '_view.yaml' || isBundleIndex(child.path))) {
+      throw new Error('Only a plain folder can be turned into a page here.')
+    }
+    const saved = await this.#adapter.createFile(indexPath(folder), patchFrontmatter('', { title: item.title || prettyName(folder) }))
+    this.#publish(saved)
+    await this.refreshTree()
+    return folder
+  }
+
+  async #flattenBundle(folder) {
+    const item = this.getEntry(folder)
+    if (!item?.canFlatten) throw new Error('Move the other files and subfolders out before converting this page.')
+    const path = this.#bundleIndex(folder)
+    const old = await this.#adapter.readFile(path)
+    const dest = folder + '.md'
+    const saved = await this.#adapter.createFile(dest, shiftRelativeLinks(derive(old), false))
+    await this.#finishConversion(saved, folder, { recursive: true, onlyFile: basename(path), expectedRaw: old.content })
+    await this.#remapRoutes(value => value === folder || value === path ? dest : value, '', folder)
+    return dest
+  }
+
+  async #finishConversion(saved, source, remove) {
+    try {
+      const check = await this.#adapter.readFile(saved.path)
+      if (check.content !== saved.content) throw new Error('The new page changed before it could be verified.')
+      await this.#adapter.deleteEntry(source, remove)
+    } catch (error) {
+      // Roll back only the copy we wrote, never a version edited in another window.
+      if (!isMissing(error)) await this.#adapter.deleteEntry(saved.path, { expectedRaw: saved.content }).catch(() => {})
+      await this.refreshTree()
+      throw error
+    }
+    this.#publish(saved)
+  }
+
+  async #remapRoutes(remap, expand = '', collapse = '') {
     const { tree, activePath, peekPath, recent } = this.state
-    this.folderPreferences({ favorites: tree.favorites.map(remap), expandedFolders: new Set([...tree.expandedFolders].map(remap)) })
-    const renamedRecent = recent.map(remap)
+    const folders = new Set([...tree.expandedFolders].filter(path => path !== collapse).map(remap))
+    if (expand) folders.add(expand)
+    this.folderPreferences({ favorites: [...new Set(tree.favorites.map(remap))], expandedFolders: folders })
+    const renamedRecent = [...new Set(recent.map(remap))]
     persist(workspaceKey(this.state.workspace.id, 'recent'), renamedRecent)
-    this.#store.setState({ recent: renamedRecent })
+    const history = this.state.history
+    this.#store.setState({ recent: renamedRecent, history: { ...history, stack: history.stack.map(route => route && ({
+      path: remap(route.path), peek: remap(route.peek),
+    })) } })
     await this.refreshTree()
     if (remap(activePath) !== activePath || remap(peekPath) !== peekPath) {
       await this.locateRoute(remap(activePath), remap(peekPath), { intent: 'replace' })
     }
-    return to
   }
 
   #forget(path) {
@@ -455,6 +617,7 @@ export class WorkspaceCommands {
       const config = parseViewConfig(snapshot.content)
       this.#index.set(path, { raw: snapshot.content, config })
       update.metadata.set(dirname(path), { title: config.title, icon: config.icon, config })
+      if (old?.config?.enabled !== config.enabled) this.#refreshLinks(true)
     } else if (isPage(path)) {
       const doc = old?.raw === snapshot.content && old?.mtime === snapshot.lastModified ? old : derive(snapshot)
       this.#index.set(path, doc)
@@ -463,7 +626,7 @@ export class WorkspaceCommands {
         this.#dirtyLinks.add(path)
         this.#refreshLinks(old?.title !== doc.title)
       } else if (old?.icon !== doc.icon) this.#refreshLinks()
-      if (old !== doc || !metadata.has(path)) update.metadata.set(path, { title: doc.title, icon: doc.icon, properties: doc.properties, mtime: doc.mtime })
+      if (old !== doc || !metadata.has(path)) update.metadata.set(path, { title: doc.title, named: doc.named, icon: doc.icon, properties: doc.properties, mtime: doc.mtime })
       const current = openDocuments.get(path)
       if ((open || current) && (current?.raw !== doc.raw || current?.mtime !== doc.mtime)) {
         update.openDocuments = new Map(openDocuments)
@@ -482,7 +645,7 @@ export class WorkspaceCommands {
       this.#linksScheduled = false
       const topology = this.#linkTopologyChanged
       if (topology) {
-        this.#resolveWiki = createWikilinkResolver(this.#entries, this.#index)
+        this.#resolveWiki = createWikilinkResolver(this.#entries, this.#index, path => this.route(path))
         this.#incoming.clear()
         this.#outgoing.clear()
         this.#dirtyLinks = new Set(this.#references.keys())
@@ -496,8 +659,10 @@ export class WorkspaceCommands {
         }
         const doc = this.#index.get(path)
         if (!doc || !this.#entries.has(path)) { this.#outgoing.delete(path); continue }
-        const links = extractLinks(doc, this.#resolveWiki, this.#references.get(path))
-          .filter(({ targetPath }) => this.#entries.get(targetPath)?.kind === 'file')
+        const links = extractLinks(doc, this.#resolveWiki, this.#references.get(path), target => {
+          const route = this.route(target)
+          return this.bundlePagePath(route) ? route : undefined
+        })
         this.#outgoing.set(path, new Set(links.map(link => link.targetPath)))
         for (const { targetPath, snippet } of links) {
           if (!this.#incoming.has(targetPath)) this.#incoming.set(targetPath, new Map())
@@ -515,8 +680,8 @@ export class WorkspaceCommands {
     clearTimeout(this.#eventTimer)
     if (!paths) this.#enqueue([...this.#entries.values()].filter(entry => entry.kind === 'file').map(entry => entry.path))
     else this.#enqueue(paths.filter(path => isPage(path) || basename(path) === '_view.yaml'))
-    const current = [this.state.activePath, this.state.peekPath].filter(path =>
-      this.state.openDocuments.has(path) && (!paths || paths.some(candidate => isWithin(path, candidate))))
+    const current = new Set([this.state.activePath, this.state.peekPath].map(path => this.bundlePagePath(path)).filter(path =>
+      path && (!paths || paths.some(candidate => isWithin(path, candidate)))))
     for (const path of current) void this.#loadOpen(path)
     this.#eventTimer = setTimeout(() => { void this.refreshTree().catch(error => {
       if (error.name !== 'NotAllowedError') report(error)

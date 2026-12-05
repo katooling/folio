@@ -1,4 +1,4 @@
-import { dirname, isWithin, join } from '../storage/adapter.js'
+import { canPromote, dirname, folderForPage, isWithin, join } from '../storage/adapter.js'
 import { pressed, shortcutHint, tooltip } from '../state/shortcuts.js'
 import { h, openMenu, report, resizeRail, typing } from '../ui/dom.js'
 import { entryIcon, icon, iconButton } from '../ui/icons.js'
@@ -113,22 +113,27 @@ export function createSidebar(actions) {
     const branch = (entries, depth = 1) => entries.filter(entry => entry.name !== '_view.yaml').sort(compare).map(entry => {
       const metadata = actions.entry(entry.path)
       const folder = entry.kind === 'directory'
+      const canNest = !folder && canPromote(entry.path)
+      const kids = metadata?.children || []
+      const disclose = folder && (!metadata?.bundle || kids.some(child => child.name !== '_view.yaml'))
       const expanded = data.expandedFolders.has(entry.path)
       const groupId = 'tree-children-' + ++ordinal
       const label = metadata?.title || (folder ? entry.name : actions.pretty(entry.path))
       const row = h('div', { class: 'tree-row', role: 'treeitem', tabindex: '-1', 'aria-level': String(depth),
-        'aria-label': label, 'aria-expanded': folder ? String(expanded) : undefined,
-        'aria-selected': String(entry.path === activePath), 'aria-owns': folder && expanded ? groupId : undefined,
-        draggable: true, dataset: { path: entry.path, folder: String(folder) } })
-      const arrow = folder ? iconButton('right', `${expanded ? 'Collapse' : 'Expand'} ${entry.name}`, event => {
+        'aria-label': label, 'aria-expanded': disclose ? String(expanded) : undefined,
+        'aria-selected': String(entry.path === activePath), 'aria-owns': disclose && expanded ? groupId : undefined,
+        draggable: true, dataset: { path: entry.path, folder: String(folder), nest: String(canNest) } })
+      const arrow = disclose ? iconButton('right', `${expanded ? 'Collapse' : 'Expand'} ${entry.name}`, event => {
         event.stopPropagation()
         focused = entry.path
         actions.expand(entry.path)
         focus(entry.path)
       }, { class: 'tree-arrow', tabindex: '-1' }) : h('span', { class: 'tree-indent' })
-      const plus = folder ? iconButton('plus', `New page in ${entry.name}`, event => {
+      const subpage = metadata?.bundle || canNest
+      const plus = folder || subpage ? iconButton('plus', subpage ? `New subpage under ${label}` : `New page in ${entry.name}`, event => {
         event.stopPropagation()
-        actions.newPage(entry.path, event.currentTarget)
+        const create = subpage ? actions.newSubpage : actions.newPage
+        create(entry.path, event.currentTarget)
       }, { class: 'tree-action', tabindex: '-1' }) : null
       const menu = iconButton('more', 'Actions for ' + label, event => {
         event.stopPropagation()
@@ -157,7 +162,8 @@ export function createSidebar(actions) {
         if (editing || event.target.closest('input,button')) return
         clearTimeout(clickTimer)
         clickTimer = undefined
-        if (folder) { actions.expand(entry.path); focus(entry.path) }
+        if (disclose) { actions.expand(entry.path); focus(entry.path) }
+        else if (metadata?.bundle) actions.navigate(entry.path)
         else rename(entry.path)
       })
       row.addEventListener('contextmenu', event => {
@@ -175,7 +181,7 @@ export function createSidebar(actions) {
         event.dataTransfer.effectAllowed = 'move'
       })
       row.addEventListener('dragend', endDrag)
-      if (folder && expanded) return [row, h('div', { class: 'tree-group', role: 'group', id: groupId }, branch(entry.children || [], depth + 1))]
+      if (disclose && expanded) return [row, h('div', { class: 'tree-group', role: 'group', id: groupId }, branch(kids, depth + 1))]
       return row
     })
     tree.replaceChildren(...branch(data.entries).flat())
@@ -199,10 +205,16 @@ export function createSidebar(actions) {
   }
 
   function destination(event) {
-    const folder = event.target.closest('.tree-row[data-folder="true"]')
-    const path = folder?.dataset.path || ''
+    const row = event.target.closest('.tree-row')
+    if (row?.dataset.nest === 'true') {
+      const leaf = row.dataset.path
+      const folder = folderForPage(leaf)
+      return leaf !== drag && !isWithin(folder, drag) && dirname(drag) !== folder ? { leaf, target: row } : null
+    }
+    if (row && row.dataset.folder !== 'true') return null
+    const path = row?.dataset.path || ''
     return isWithin(path, drag) || dirname(drag) === path ? null
-      : { path, target: folder || (head.contains(event.target) ? head : scroll) }
+      : { path, target: row || (head.contains(event.target) ? head : scroll) }
   }
 
   scroll.addEventListener('dragover', event => {
@@ -223,6 +235,7 @@ export function createSidebar(actions) {
     endDrag()
     if (!next || !entry) return
     event.preventDefault()
+    if (next.leaf) { void actions.nest(entry.path, next.leaf).catch(report); return }
     void actions.move(entry.path, join(next.path, entry.name)).then(() => {
       if (next.path) actions.expand(next.path, true)
     }).catch(report)
@@ -235,14 +248,14 @@ export function createSidebar(actions) {
     const path = row.dataset.path
     const entry = actions.entry(path)
     const folder = entry.kind === 'directory'
-    const expanded = state.tree.expandedFolders.has(path)
+    const expanded = row.getAttribute('aria-expanded') === 'true'
     const rows = ordered()
     const index = rows.indexOf(row)
     let action
     if (pressed(event, 'rename')) action = () => rename(path)
     else if (pressed(event, 'treeUp')) action = () => focus(rows[index - 1]?.dataset.path || path)
     else if (pressed(event, 'treeDown')) action = () => focus(rows[index + 1]?.dataset.path || path)
-    else if (pressed(event, 'treeExpand') && folder) action = () => {
+    else if (pressed(event, 'treeExpand') && row.hasAttribute('aria-expanded')) action = () => {
       if (!expanded) { focused = path; actions.expand(path, true); focus(path) }
       else if (rows[index + 1]?.dataset.path.startsWith(path + '/')) focus(rows[index + 1].dataset.path)
     }
@@ -251,7 +264,7 @@ export function createSidebar(actions) {
       else if (dirname(path)) focus(dirname(path))
     }
     else if (pressed(event, 'treeOpen')) action = () => actions.navigate(path)
-    else if (pressed(event, 'treePeek') && !folder) action = () => actions.peek(path)
+    else if (pressed(event, 'treePeek') && (!folder || entry.bundle)) action = () => actions.peek(path)
     else if (pressed(event, 'treeDelete')) action = () => actions.delete(path, folder, row)
     else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) action = () => openMenu(row, actions.menu(path, folder, rename))
     else if (event.key === 'Home') action = () => focus(rows[0]?.dataset.path)

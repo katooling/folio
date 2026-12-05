@@ -77,6 +77,8 @@ export class FolderView {
     const header = h('header', { class: 'folder-title' }, h('button', { type: 'button', class: 'folder-icon',
       'aria-label': 'Set folder icon', onClick: event => this.actions.pickIcon(this.path, true, entry.icon, event.currentTarget),
     }, entry.icon ? h('span', { class: 'emoji' }, entry.icon) : entryIcon(entry, 30)), h('h1', {}, title),
+    this.path && !entry.children.some(child => child.name === '_view.yaml' || /^index\.md$/i.test(child.name))
+      ? h('button', { type: 'button', class: 'button', onClick: () => this.actions.writePage(this.path) }, icon('file', 15), 'Write page') : '',
     !config?.enabled ? h('button', { type: 'button', class: 'button', onClick: event => this.actions.addBoard(this.path, event.currentTarget) }, icon('plus', 15), 'Add Board View') : '')
     if (!config?.enabled) {
       this.visible = pages.map(page => page.path)

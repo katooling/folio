@@ -55,7 +55,7 @@ export function iconButton(name, label, run, attrs = {}) {
 }
 
 export const entryIcon = (entry, size = 17) => entry?.icon ? h('span', { class: 'emoji', 'aria-hidden': 'true' }, entry.icon)
-  : icon(entry?.kind === 'directory' ? entry.config?.enabled ? 'board' : 'folder' : 'file', size)
+  : icon(entry?.kind === 'directory' && !entry.bundle ? entry.config?.enabled ? 'board' : 'folder' : 'file', size)
 
 const groups = {
   'Work & Status': '✅ done check|☑️ checked|⏳ waiting hourglass|🚧 construction|🎯 target goal|🏁 finish flag|🚀 launch rocket|📌 pin|📍 location|⭐ star favorite|🔥 fire urgent|🟢 green ready|🟡 yellow waiting|🔴 red blocked|⏰ alarm deadline|📅 calendar|💼 briefcase work|🤝 handshake|📊 chart|📈 growth|🏆 trophy win',

@@ -132,6 +132,9 @@ export class BlockEditor {
     this.uid = 'editor-' + ++editorSequence
     this.element = h('div', { class: 'block-canvas', tabindex: '0', 'aria-label': 'Markdown page body' })
     this.blobs = new Map()
+    this.rows = new WeakMap()
+    this.trailing = h('button', { class: 'trailing-block', type: 'button', 'data-chrome': '',
+      onClick: () => { void this.activateNew().catch(report) } })
     this.selectionListeners = new AbortController()
     const listenerOptions = { signal: this.selectionListeners.signal }
     document.addEventListener('selectionchange', () => { this.hasFullSelection() }, listenerOptions)
@@ -268,18 +271,21 @@ export class BlockEditor {
     if (!quiet) this.actions.status('Updated from disk')
   }
 
-  row(block, index, ids) {
+  row(block, index, headingId, key) {
     const content = h('div', { class: 'block-content', tabindex: '0', 'data-block-content': String(index),
       'aria-label': block.type === 'hr' ? 'Divider' : undefined, 'data-item': '' })
     const row = h('section', { class: 'md-block', dataset: { kind: block.type, level: block.meta.level || '', blockIndex: index } })
+    const position = { key, index, startLine: block.startLine, linkVersion: this.linkVersion }
+    this.rows.set(row, position)
     content.append(renderBlock(block, {
       path: this.path, highlight,
-      headingId: () => ids[index], navigate: this.actions.navigate,
+      headingId: () => headingId, navigate: this.actions.navigate,
       resolveWiki: this.actions.resolveWiki, missingWiki: this.actions.missingWiki,
       navigateAnchor: id => this.scrollToAnchor(id),
       toggle: (line, expected) => {
         track('folio_checkbox_toggled', { surface: this.actions.surface || 'page' })
-        return this.actions.dispatch({ type: 'toggleCheckbox', path: this.path, line, expected })
+        return this.actions.dispatch({ type: 'toggleCheckbox', path: this.path,
+          line: line + position.startLine - block.startLine, expected })
       },
       image: async (path, image) => {
         const blob = await this.actions.image(path)
@@ -289,15 +295,16 @@ export class BlockEditor {
         image.src = url
       },
     }))
-    const insert = iconButton('plus', 'Insert block below', () => { void this.activateNew(index, true).catch(report) })
+    const insert = iconButton('plus', 'Insert block below', () => { void this.activateNew(position.index, true).catch(report) })
     const grip = iconButton('grip', 'Move block', event => {
+      const { index } = position
       this.actions.menu(event.currentTarget, [
         { label: 'Move up', disabled: index === 0, run: () => this.move(index, index - 1) },
         { label: 'Move down', disabled: index === this.doc.blocks.length - 1, run: () => this.move(index, index + 1) },
       ])
     }, { draggable: true, class: 'block-drag' })
     grip.addEventListener('dragstart', event => {
-      this.drag = index
+      this.drag = position.index
       event.dataTransfer.setData('application/x-folio-block', this.uid)
       event.dataTransfer.effectAllowed = 'move'
     })
@@ -315,7 +322,7 @@ export class BlockEditor {
       event.preventDefault()
       const after = row.classList.contains('drop-after')
       const from = this.drag
-      const slot = index + Number(after)
+      const slot = position.index + Number(after)
       this.clearDrop()
       this.drag = undefined
       void this.move(from, slot > from ? slot - 1 : slot).catch(report)
@@ -325,14 +332,14 @@ export class BlockEditor {
       if (!getSelection()?.isCollapsed) return
       if (block.type === 'hr') { content.focus(); return }
       const offset = clickedOffset(event, content, normalizeLines(block.raw))
-      void this.activate(index, offset).catch(report)
+      void this.activate(position.index, offset).catch(report)
     })
     content.addEventListener('keydown', event => {
       if (event.key === 'Enter' && event.target === content) {
-        event.preventDefault(); void this.activate(index).catch(report)
+        event.preventDefault(); void this.activate(position.index).catch(report)
       } else if (block.type === 'hr' && ['Backspace', 'Delete'].includes(event.key)) {
         event.preventDefault()
-        void this.activate(index).then(() => {
+        void this.activate(position.index).then(() => {
           if (!this.session) return
           this.session.input.value = ''
           return this.flush(true)
@@ -347,6 +354,14 @@ export class BlockEditor {
     for (const row of this.element.querySelectorAll('.drop-before,.drop-after')) row.classList.remove('drop-before', 'drop-after')
   }
 
+  placeRows(rows, next) {
+    for (let index = rows.length - 1; index >= 0; index--) {
+      const row = rows[index]
+      if (row.parentNode !== this.element || row.nextSibling !== next) this.element.insertBefore(row, next)
+      next = row
+    }
+  }
+
   render() {
     const doc = this.doc
     if (!doc) return
@@ -356,12 +371,38 @@ export class BlockEditor {
     const oldFocus = document.activeElement
     const focusIndex = oldFocus?.dataset.blockContent
     const ids = Object.fromEntries(headingAnchors(doc.blocks).map(({ id, index }) => [index, this.uid + '-' + id]))
-    const before = document.createDocumentFragment()
-    const after = document.createDocumentFragment()
+    const before = []
+    const after = []
+    // Reuse unchanged rows in document order, even when edits shift their line numbers.
+    const available = new Map()
+    const children = [...this.element.children]
+    for (const child of [...children].reverse()) {
+      const previous = this.rows.get(child)
+      if (!previous || (previous.linkVersion !== this.linkVersion && child.querySelector('.wikilink'))) continue
+      const matches = available.get(previous.key) || []
+      matches.push(child)
+      available.set(previous.key, matches)
+    }
+    const getRow = (block, index) => {
+      const key = JSON.stringify([block.type, ids[index], block.raw])
+      const row = available.get(key)?.pop()
+      if (!row) return this.row(block, index, ids[index], key)
+      const position = this.rows.get(row)
+      if (position.index !== index) {
+        row.dataset.blockIndex = index
+        row.querySelector('.block-content').dataset.blockContent = index
+      }
+      const delta = block.startLine - position.startLine
+      if (delta) {
+        for (const box of row.querySelectorAll('input[data-line]')) box.dataset.line = Number(box.dataset.line) + delta
+      }
+      Object.assign(position, { index, startLine: block.startLine, linkVersion: this.linkVersion })
+      return row
+    }
     const interval = session?.conflict ? session.conflict.range : session?.range
     let activeIndex = session?.index
     doc.blocks.forEach((block, index) => {
-      if (!session) { before.append(this.row(block, index, ids)); return }
+      if (!session) { before.push(getRow(block, index)); return }
       const range = absoluteRange(doc.raw, block)
       if (interval && range.start >= interval.start && range.start < interval.end) {
         if (range.start === interval.start) activeIndex = index
@@ -369,19 +410,27 @@ export class BlockEditor {
       }
       if (!interval && !session.insertion && index === session.index) return
       const precedes = interval ? range.end <= interval.start : session.insertion ? index <= session.index : index < session.index
-      ;(precedes ? before : after).append(this.row(block, index, ids))
+      ;(precedes ? before : after).push(getRow(block, index))
     })
-    const end = h('button', { class: 'trailing-block', type: 'button', 'data-chrome': '',
-      onClick: () => { void this.activateNew().catch(report) } }, doc.blocks.length ? 'Click to add a block' : emptyPrompt);
-    (session ? after : before).append(end)
-    if (!session) {
-      this.element.replaceChildren(before)
-      if (focusIndex != null) this.element.querySelector(`[data-block-content="${focusIndex}"]`)?.focus({ preventScroll: true })
-    } else {
-      for (const child of [...this.element.children]) if (child !== session.row) child.remove()
-      session.row.before(before)
-      session.row.after(after)
+    const keep = new Set([...before, ...after, this.trailing, session?.row])
+    for (const child of children) if (!keep.has(child)) child.remove()
+    const prompt = doc.blocks.length ? 'Click to add a block' : emptyPrompt
+    if (this.trailing.textContent !== prompt) this.trailing.textContent = prompt
+    if (!this.trailing.parentNode) this.element.append(this.trailing)
+    if (session) {
+      // Leave the live textarea connected and move preview rows around it, not through it.
+      if (!session.row.parentNode) {
+        const next = after.find(row => row.parentNode === this.element) || this.trailing
+        next.before(session.row)
+      }
+      this.placeRows(after, this.trailing)
+      this.placeRows(before, session.row)
       if (activeIndex != null) session.index = activeIndex
+    } else {
+      this.placeRows(before, this.trailing)
+      if (focusIndex != null && document.activeElement !== oldFocus) {
+        this.element.querySelector(`[data-block-content="${focusIndex}"]`)?.focus({ preventScroll: true })
+      }
     }
     for (const [image, url] of this.blobs) {
       if (!image.isConnected) { URL.revokeObjectURL(url); this.blobs.delete(image) }
@@ -425,7 +474,6 @@ export class BlockEditor {
     const row = h('section', { class: 'md-block editing', dataset: { kind: options.kind, level: options.level || '' } }, input)
     const session = { ...options, saved: options.value, input, row, conflict: null, slash: null }
     this.session = session
-    this.element.append(row)
     if (session.rawMode) this.element.replaceChildren(row)
     else this.render()
     if (options.height) input.style.minHeight = options.height + 'px'

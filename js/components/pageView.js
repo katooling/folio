@@ -6,9 +6,10 @@ import { BlockEditor } from './blockEditor.js'
 import { inlineInput, propertyBar } from './propertyBar.js'
 
 export class PageView {
-  constructor(path, actions) {
+  constructor(path, actions, bundlePath = '') {
     this.path = path
     this.actions = actions
+    this.bundlePath = bundlePath
     this.element = h('article', { class: 'page' })
     this.header = h('header', { class: 'page-header' })
     this.saveStatus = h('div', { class: 'page-status', 'aria-live': 'polite' })
@@ -115,6 +116,33 @@ export class PageView {
         h('span', { class: 'backlink-label' }, item.title || item.name,
           h('small', {}, dirname(item.path).split('/').filter(Boolean).join(' › ') || 'Workspace root')),
         h('span', { class: 'backlink-snippet' }, item.snippet)))))))
+  }
+
+  updateSubpages(children) {
+    if (!children.length) {
+      this.subpages?.remove()
+      this.subpages = this.subpageKey = null
+      return
+    }
+    const key = JSON.stringify(children.map(({ path, title, icon, bundle }) => [path, title, icon, bundle]))
+    if (this.subpageKey === key) return
+    this.subpageKey = key
+    if (!this.subpages) {
+      this.subpageSummary = h('summary')
+      this.subpageList = h('ul')
+      this.subpages = h('section', { class: 'page-subpages', 'aria-label': 'Subpages' },
+        h('details', { open: true }, this.subpageSummary, this.subpageList),
+        h('button', { class: 'subpage-add', type: 'button', onClick: event => this.actions.newSubpage(this.bundlePath, event.currentTarget) },
+          icon('plus', 14), 'Add subpage'))
+      this.element.insertBefore(this.subpages, this.backlinks || null)
+    }
+    this.subpageSummary.textContent = 'Subpages (' + children.length + ')'
+    this.subpageList.replaceChildren(...children.map(item => h('li', {}, h('a', {
+      href: './?path=' + encodeURIComponent(item.path), onClick: event => {
+        event.preventDefault()
+        this.actions.navigate(item.path, event.metaKey || event.ctrlKey)
+      },
+    }, entryIcon(item), item.title || item.name))))
   }
 
   renderHeader() {

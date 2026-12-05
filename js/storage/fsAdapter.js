@@ -1,4 +1,4 @@
-import { basename, dirname, diskChanged, exists, isMissing, join, notFound, pathParts, protectedName, sortEntries, visibleName, writableAsset, writableText } from './adapter.js'
+import { basename, dirname, diskChanged, exists, isMissing, isSystemFile, join, notFound, pathParts, protectedName, sortEntries, visibleName, writableAsset, writableText } from './adapter.js'
 
 const permission = { mode: 'readwrite' }
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
@@ -123,7 +123,7 @@ async function writeAtomic(handle, content) {
 }
 
 async function diskInventory(handle, relative = '', files = new Map(), hashFiles = true) {
-  if (relative && protectedName(handle.name)) throw new Error('The folder contains protected entries.')
+  if (relative && protectedName(handle.name) && !(handle.kind === 'file' && isSystemFile(handle.name))) throw new Error('The folder contains protected entries.')
   if (handle.kind === 'directory') {
     files.set(relative, { directory: true })
     for await (const child of handle.values()) await diskInventory(child, join(relative, child.name), files, hashFiles)
@@ -159,15 +159,17 @@ export class FsAccessAdapter {
   async listTree() {
     const visit = async (directory, folder) => {
       const items = []
+      let count = 0
       for await (const child of directory.values()) {
+        if (!(child.kind === 'file' && isSystemFile(child.name))) count++
         if (!visibleName(child.name, child.kind)) continue
         const path = join(folder, child.name)
         if (child.kind === 'file') items.push({ path, name: child.name, kind: child.kind })
-        else items.push(visit(child, path).then(children => ({ path, name: child.name, kind: child.kind, children })))
+        else items.push(visit(child, path).then(result => ({ path, name: child.name, kind: child.kind, ...result })))
       }
-      return (await Promise.all(items)).sort(sortEntries)
+      return { count, children: (await Promise.all(items)).sort(sortEntries) }
     }
-    return visit(this.#root, '')
+    return (await visit(this.#root, '')).children
   }
 
   async #file(path) {
@@ -248,11 +250,11 @@ export class FsAccessAdapter {
     if (source.kind === 'file') {
       writableText(from)
       writableText(to)
-      if (typeof source.move === 'function') {
-        try { await source.move(destinationParent, destinationName); return }
-        catch (error) {
-          if (!await find(parent, name) || await find(destinationParent, destinationName)) throw error
-        }
+    }
+    if (typeof source.move === 'function') {
+      try { await source.move(destinationParent, destinationName); return }
+      catch (error) {
+        if (!await find(parent, name) || await find(destinationParent, destinationName)) throw error
       }
     }
     const before = await diskInventory(source)
@@ -284,13 +286,21 @@ export class FsAccessAdapter {
     await parent.removeEntry(name, { recursive: source.kind === 'directory' })
   }
 
-  async deleteEntry(path, { recursive = false } = {}) {
+  async deleteEntry(path, { recursive = false, expectedRaw, onlyFile } = {}) {
     pathParts(path)
     const parent = await directoryAt(this.#root, dirname(path))
     const name = basename(path)
     const handle = await find(parent, name)
     if (!handle) throw notFound(path)
-    if (handle.kind === 'file') writableText(path)
+    if (handle.kind === 'file') {
+      writableText(path)
+      if (onlyFile || (expectedRaw !== undefined && (await snapshot(handle, path)).content !== expectedRaw)) throw diskChanged()
+    } else if (onlyFile) {
+      for await (const child of handle.values()) {
+        if (child.kind !== 'file' || (child.name !== onlyFile && !isSystemFile(child.name))) throw diskChanged()
+      }
+      if ((await snapshot(await handle.getFileHandle(onlyFile), join(path, onlyFile))).content !== expectedRaw) throw diskChanged()
+    } else if (expectedRaw !== undefined) throw diskChanged()
     else if (recursive) await diskInventory(handle, '', new Map(), false)
     await parent.removeEntry(name, { recursive })
   }

@@ -1,4 +1,4 @@
-import { basename, dirname, diskChanged, exists, isWithin, notFound, pathParts, sortEntries, visibleName, writableAsset, writableText } from './adapter.js'
+import { basename, dirname, diskChanged, exists, isSystemFile, isWithin, notFound, pathParts, sortEntries, visibleName, writableAsset, writableText } from './adapter.js'
 
 export class MemoryAdapter {
   kind = 'memory'
@@ -21,18 +21,20 @@ export class MemoryAdapter {
 
   async listTree() {
     const byFolder = new Map()
-    for (const path of [...this.#folders, ...this.#files.keys()]) {
+    const counts = new Map()
+    for (const path of [...this.#folders, ...this.#files.keys(), ...this.#blobs.keys()]) {
       if (!path) continue
       const kind = this.#folders.has(path) ? 'directory' : 'file'
       const name = basename(path)
-      if (!visibleName(name, kind)) continue
       const folder = dirname(path)
+      if (!(kind === 'file' && isSystemFile(name))) counts.set(folder, (counts.get(folder) || 0) + 1)
+      if (!visibleName(name, kind)) continue
       const siblings = byFolder.get(folder) || []
       siblings.push({ path, name, kind })
       byFolder.set(folder, siblings)
     }
     const branch = folder => (byFolder.get(folder) || []).sort(sortEntries).map(entry =>
-      entry.kind === 'directory' ? { ...entry, children: branch(entry.path) } : entry)
+      entry.kind === 'directory' ? { ...entry, count: counts.get(entry.path) || 0, children: branch(entry.path) } : entry)
     return branch('')
   }
 
@@ -111,16 +113,22 @@ export class MemoryAdapter {
     this.#emit([from, to])
   }
 
-  async deleteEntry(path, { recursive = false } = {}) {
+  async deleteEntry(path, { recursive = false, expectedRaw, onlyFile } = {}) {
     pathParts(path)
     if (this.#files.has(path)) {
       writableText(path)
+      if (onlyFile || (expectedRaw !== undefined && this.#files.get(path).content !== expectedRaw)) throw diskChanged()
       this.#files.delete(path)
     } else {
       if (!this.#folders.has(path)) throw notFound(path)
       const folders = [...this.#folders].filter(entry => isWithin(entry, path))
       const files = [...this.#files.keys()].filter(entry => isWithin(entry, path))
       const blobs = [...this.#blobs.keys()].filter(entry => isWithin(entry, path))
+      if (onlyFile) {
+        const index = path + '/' + onlyFile
+        if (folders.length > 1 || blobs.length || files.some(file => file !== index && !isSystemFile(basename(file)))
+          || this.#files.get(index)?.content !== expectedRaw) throw diskChanged()
+      } else if (expectedRaw !== undefined) throw diskChanged()
       if (!recursive && (folders.length > 1 || files.length || blobs.length)) throw new Error('The folder is not empty.')
       for (const entry of folders) this.#folders.delete(entry)
       for (const entry of files) this.#files.delete(entry)

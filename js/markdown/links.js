@@ -21,10 +21,14 @@ export function linkSyntax(text, index) {
     else if (text[end] === ')') { if (!parentheses) break; parentheses-- }
   }
   if (text[end] !== ')') return
-  const raw = text.slice(close + 2, end).trim()
+  const contents = text.slice(close + 2, end)
+  const raw = contents.trim()
   const target = /^(?:<([^>]+)>|(\S+?))(?:\s+["'][\s\S]*["'])?$/.exec(raw)
   if (!target) return
-  return { end: end + 1, img, label: text.slice(start, close), href: (target[1] || target[2]).replace(/\\([()])/g, '$1') }
+  const destination = target[1] || target[2]
+  const hrefStart = close + 2 + contents.length - contents.trimStart().length + Number(Boolean(target[1]))
+  return { end: end + 1, img, label: text.slice(start, close), destination, hrefStart,
+    href: destination.replace(/\\([()])/g, '$1') }
 }
 
 export function wikiSyntax(text, index) {
@@ -53,36 +57,42 @@ const folded = value => value.normalize('NFC').toLowerCase()
 const stem = value => value.replace(/\.md$/i, '')
 const pathOrder = (a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0)
 
-export function createWikilinkResolver(entries, docs) {
+export function createWikilinkResolver(entries, docs, route = path => path) {
   const paths = new Set()
   const byPath = new Map()
   const byStem = new Map()
   const byTitle = new Map()
   for (const { path, kind } of entries.values()) {
     if ((kind && kind !== 'file') || !isPage(path)) continue
-    paths.add(path)
+    paths.add(route(path))
+    byPath.set(folded(path), route(path))
   }
   for (const path of [...paths].sort(pathOrder)) {
     const key = folded(path)
-    if (!byPath.has(key)) byPath.set(key, path)
+    byPath.set(key, path)
+    if (!isPage(path) && !byPath.has(folded(path + '.md'))) byPath.set(folded(path + '.md'), path)
     const name = folded(stem(basename(path)))
     byStem.set(name, byStem.has(name) ? null : path)
   }
-  for (const { path, title } of docs.values()) {
+  for (const { path: file, title } of docs.values()) {
+    const path = file && route(file)
     if (!title || !paths.has(path)) continue
     const key = folded(title)
     const first = byTitle.get(key)
     if (!first || pathOrder(path, first) < 0) byTitle.set(key, path)
   }
   const matchPath = path => {
+    path = path.replace(/\/$/, '')
     const markdown = path + '.md'
     return (paths.has(path) && path) || (paths.has(markdown) && markdown) || byPath.get(folded(path)) || byPath.get(folded(markdown))
   }
   return (target, fromPath) => {
     const query = target.trim()
-    if (!query) return paths.has(fromPath) ? fromPath : undefined
+    if (!query) return paths.has(route(fromPath)) ? route(fromPath) : undefined
     if (query.startsWith('./') || query.startsWith('../')) return matchPath(linkTarget(fromPath, query) || '')
-    return matchPath(query) || (!query.includes('/') && (matchPath(join(dirname(fromPath), query)) ||
+    const folder = dirname(fromPath)
+    return matchPath(query) || (!query.includes('/') && (matchPath(join(folder, query)) ||
+      (route(fromPath) === folder && matchPath(join(dirname(folder), query))) ||
       byStem.get(folded(stem(query))) || byTitle.get(folded(query)))) || undefined
   }
 }
@@ -105,24 +115,24 @@ export function headingAnchors(blocks) {
 }
 
 function visibleSource(block) {
-  if (block.type === 'code' || block.type === 'image') return ''
+  if (block.type === 'code') return ''
   if (block.type !== 'list' && block.type !== 'blockquote') return block.raw
-  // Do not count links inside fenced code nested in quotes or lists.
+  // Mask nested fences without moving any source offsets.
   let fence
-  return linesOf(block.raw).map(({ text }) => {
+  return linesOf(block.raw).map(({ text, eol }) => {
     const line = text.replace(/^(?:[ \t]*>[ \t]?)+/, '').replace(/^\s*(?:[-*+]|\d+[.)])[ \t]+/, '')
     const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(line)
-    if (marker && !fence) { fence = marker[1]; return '' }
-    if (!fence) return line
+    if (marker && !fence) { fence = marker[1]; return ' '.repeat(text.length) + eol }
+    if (!fence) return text + eol
     if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null
-    return ''
-  }).join('\n')
+    return ' '.repeat(text.length) + eol
+  }).join('')
 }
 
 export function linkReferences(doc) {
   const refs = []
   for (const block of doc.blocks) {
-    const text = visibleSource(block)
+    const text = block.type === 'image' ? '' : visibleSource(block)
     for (let index = 0; index < text.length;) {
       const char = text[index]
       if (char === '\\') { index += 2; continue }
@@ -141,11 +151,63 @@ export function linkReferences(doc) {
   return refs
 }
 
-export function extractLinks(doc, resolve, references = linkReferences(doc)) {
+export function extractLinks(doc, resolve, references = linkReferences(doc), pageRoute = path => isPage(path) ? path : undefined) {
   const links = new Map()
   for (const { wiki, href, snippet } of references) {
-    const targetPath = wiki ? resolve(wiki.target, doc.path) : linkTarget(doc.path, href)
-    if (targetPath && isPage(targetPath) && targetPath !== doc.path && !links.has(targetPath)) links.set(targetPath, { targetPath, snippet })
+    const target = wiki ? resolve(wiki.target, doc.path) : linkTarget(doc.path, href)
+    const targetPath = target && pageRoute(target)
+    if (targetPath && targetPath !== pageRoute(doc.path) && !links.has(targetPath)) links.set(targetPath, { targetPath, snippet })
   }
   return [...links.values()]
+}
+
+// Change only path tokens, retaining YAML, code, line endings, aliases and link titles.
+export function shiftRelativeLinks(doc, deeper) {
+  const { raw, frontmatter, blocks } = doc
+  const edits = []
+  const shift = (destination, start, relativeOnly = false) => {
+    if (!destination || /^(?:[a-z][a-z\d+.-]*:|[/?#])/i.test(destination)) return
+    if (relativeOnly && !/^\.\.?\//.test(destination)) return
+    const next = deeper ? '../' + destination.replace(/^\.\//, '')
+      : destination.startsWith('../') ? destination.slice(3).replace(/^(?!\.\.\/)/, './') : destination
+    if (next !== destination) edits.push({ start, end: start + destination.length, next })
+  }
+  for (const block of blocks) {
+    const text = visibleSource(block)
+    const start = frontmatter.offset + block.start
+    for (let index = 0; index < text.length;) {
+      const char = text[index]
+      if (index === 0 || /[\r\n]/.test(text[index - 1])) {
+        const definition = /^( {0,3}\[(?!\[)[^\]\r\n]+\]:[ \t]*)(?:<([^>\r\n]+)>|([^\s]+))/.exec(text.slice(index))
+        if (definition) {
+          shift(definition[2] || definition[3], start + index + definition[1].length + Number(Boolean(definition[2])))
+          index += definition[0].length
+          continue
+        }
+      }
+      if (char === '\\') { index += 2; continue }
+      if (char === '`') { index = codeSpan(text, index).end; continue }
+      const wiki = char === '[' ? wikiSyntax(text, index) : undefined
+      if (wiki) {
+        const leading = /^\s*/.exec(text.slice(index + 2))[0].length
+        shift(wiki.target, start + index + 2 + leading, true)
+        index = wiki.end
+        continue
+      }
+      const link = char === '[' || char === '!' ? linkSyntax(text, index) : undefined
+      if (link) {
+        shift(link.destination, start + link.hrefStart)
+        // A linked image can have a second destination inside its label.
+        const labelStart = index + (link.img ? 2 : 1)
+        for (let cursor = link.label.indexOf('!['); cursor >= 0; cursor = link.label.indexOf('![', cursor + 2)) {
+          const image = linkSyntax(text, labelStart + cursor)
+          if (image?.end <= labelStart + link.label.length) shift(image.destination, start + image.hrefStart)
+        }
+        index = link.end
+      } else index++
+    }
+  }
+  let content = raw
+  for (const { start, end, next } of edits.sort((a, b) => b.start - a.start)) content = content.slice(0, start) + next + content.slice(end)
+  return content
 }

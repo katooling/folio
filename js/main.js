@@ -4,7 +4,7 @@ import { WorkspaceCommands } from './state/commands.js'
 import { bindGlobal, pressed } from './state/shortcuts.js'
 import { chooseDirectory, FsAccessAdapter, queryDirectory, recentDirectories, rememberDirectory, removeRecentDirectory, requestDirectory, supportsDisk } from './storage/fsAdapter.js'
 import { demoWorkspace } from './storage/memoryAdapter.js'
-import { basename, dirname, flatten, isPage, pathParts, prettyName } from './storage/adapter.js'
+import { basename, canPromote, dirname, flatten, isPage, pathParts, prettyName } from './storage/adapter.js'
 import { displayValue } from './storage/viewConfig.js'
 import { installButton, setupPwa } from './pwa.js'
 import { announce, closeMenu, h, openMenu, report, showToast, typing } from './ui/dom.js'
@@ -67,6 +67,7 @@ function currentPage(target = document.activeElement) {
 }
 
 const entry = path => commands.getEntry(path)
+const pagePath = path => commands.bundlePagePath(path)
 const dispatch = command => commands.dispatch(command)
 const favorite = path => { void dispatch({ type: 'toggleFavorite', path }).catch(report) }
 const expanded = (path, force) => commands.toggleExpanded(path, force)
@@ -141,8 +142,8 @@ async function enter(adapter, keepRoute = false, mode = adapter.kind === 'memory
   })
   const root = state().tree.entries
   const readme = root.find(item => /^readme\.md$/i.test(item.name) && item.kind === 'file')?.path
-  const path = saved.hasPath && (!saved.path || entry(saved.path)) ? saved.path : readme || ''
-  const peek = entry(saved.peek)?.kind === 'file' ? saved.peek : ''
+  const path = saved.hasPath && (!saved.path || entry(commands.route(saved.path))) ? saved.path : readme || ''
+  const peek = pagePath(commands.route(saved.peek)) ? saved.peek : ''
   const { workspace } = state()
   if (!switching && history.state?.folio === workspace.id) {
     const stack = persistedHistory(workspace)
@@ -225,8 +226,9 @@ async function start() {
 async function navigate(path, asPeek = false, anchor = '', search = false, peekSource = '') {
   try {
     if (!await flushEditors()) return false
+    path = commands.route(path)
     if (!entry(path)) throw new Error('That page or folder is no longer in the workspace.')
-    const preview = asPeek && isPage(path) && entry(path)?.kind === 'file'
+    const preview = asPeek && Boolean(pagePath(path))
     if (preview) {
       await dispatch({ type: 'openPeek', path, options: { anchor } })
       if (peekSource) track('folio_side_peek_opened', { source: peekSource })
@@ -239,7 +241,7 @@ async function navigate(path, asPeek = false, anchor = '', search = false, peekS
 
 function requestScroll(path, value, search) {
   if (!value) return
-  pendingFind = { path, value, search }
+  pendingFind = { path: pagePath(commands.route(path)), value, search }
   scrollPending()
 }
 
@@ -273,7 +275,11 @@ window.addEventListener('popstate', () => {
       return
     }
     const { path, peek } = urlRoute()
-    await commands.locateRoute(entry(path) ? path : '', entry(peek)?.kind === 'file' ? peek : '', { intent: 'pop', index: history.state?.index })
+    const stack = state().history.stack[history.state?.index]
+    const main = entry(commands.route(path)) ? path : stack?.path || ''
+    const side = pagePath(commands.route(peek)) ? peek : stack?.peek || ''
+    await commands.locateRoute(entry(commands.route(main)) ? main : '', pagePath(commands.route(side)) ? side : '',
+      { intent: main === path && side === peek ? 'pop' : 'replace', index: history.state?.index, anchor: location.hash.slice(1) })
     requestScroll(peek || path, location.hash.slice(1), false)
   })().catch(report)
 })
@@ -302,6 +308,19 @@ function newPage(folder = activeFolder(), trigger) {
   }, trigger, 'Create page')
 }
 
+function newSubpage(path, trigger) {
+  modals.nameDialog('New Subpage', 'Page title', '', async title => {
+    if (!await flushEditors()) throw new Error('Resolve the open edit before adding a subpage.')
+    await openNewPage(await dispatch({ type: 'createSubpage', path, title }))
+    announce('Subpage created')
+  }, trigger, 'Create page')
+}
+
+async function writeFolderPage(path) {
+  if (!await flushEditors()) return
+  await openNewPage(await dispatch({ type: 'writeFolderPage', path }))
+}
+
 async function createPage(folder, title, properties) {
   if (!await flushEditors()) throw new Error('Resolve the open edit before creating a page.')
   return dispatch({ type: 'createPage', folder, title, properties })
@@ -312,7 +331,7 @@ async function openNewPage(path, asPeek = false) {
   const view = asPeek ? previewView : pageView
   // In the modal flow, let the dialog close and finish its focus restoration first.
   requestAnimationFrame(() => {
-    if (view?.element.isConnected && view.path === path && view.doc?.blocks?.length === 0
+    if (view?.element.isConnected && view.path === pagePath(commands.route(path)) && view.doc?.blocks?.length === 0
       && !view.editor.session && !document.querySelector('dialog[open]')) void view.editor.activateNew().catch(report)
   })
 }
@@ -339,6 +358,7 @@ async function addBoard(path, trigger) {
   await commands.primeFolder(path)
   const pages = await commands.inspectFolder(path)
   modals.addBoardView(path, pages, async (path, group, columns) => {
+    if (!await flushEditors()) throw new Error('Resolve the open edit before adding a board view.')
     await dispatch({ type: 'addBoardView', path, group, columns })
     track('folio_view_used', { view: 'board', action: 'board_added' })
     announce('Board view added')
@@ -378,6 +398,18 @@ async function move(path, to) {
   return dispatch({ type: 'moveEntry', path, to })
 }
 
+async function nest(path, target) {
+  if (!await flushEditors()) throw new Error('Resolve the open edit before nesting this entry.')
+  await dispatch({ type: 'nestEntry', path, target })
+  showToast('Nested inside ' + (entry(commands.route(target))?.title || prettyName(target)))
+}
+
+async function flattenBundle(path) {
+  if (!await flushEditors()) return
+  await dispatch({ type: 'flattenBundle', path })
+  showToast('Converted to single file')
+}
+
 async function duplicate(path) {
   if (!await flushEditors()) return
   await navigate(await dispatch({ type: 'duplicatePage', path }))
@@ -393,10 +425,18 @@ function menu(path, folder, renameHere = ui?.sidebar.rename) {
   if (!item) return []
   const fav = state().tree.favorites.includes(path)
   const shared = [
-    { label: 'Set Icon…', run: () => pickIcon(path, folder, item.icon) },
+    { label: 'Set Icon…', run: () => pickIcon(item.bundle ? pagePath(path) : path, folder && !item.bundle, item.icon) },
     path ? { label: fav ? 'Remove Favorite' : 'Add Favorite', run: () => favorite(path) } : null,
     path ? { label: 'Rename', hint: 'F2', run: () => { if (state().settings.sidebarCollapsed) toggleSidebar(); renameHere(path) } } : null,
     path ? { label: 'Copy Relative Path', run: () => copyRelative(path) } : null,
+  ]
+  if (item.bundle) return [
+    { label: 'New Subpage', run: event => newSubpage(path, event?.currentTarget) },
+    { label: 'Open in Side Peek', run: () => navigate(path, true, '', false, 'sidebar') },
+    { label: 'Add Board View', run: () => addBoard(path) },
+    ...shared,
+    item.canFlatten ? { label: 'Convert to Single File', run: () => flattenBundle(path) } : null,
+    { label: 'Delete', danger: true, run: () => deleteEntry(path, true) },
   ]
   return folder ? [
     { label: 'New Page', run: () => newPage(path) },
@@ -408,13 +448,14 @@ function menu(path, folder, renameHere = ui?.sidebar.rename) {
   ] : [
     { label: 'Open', run: () => navigate(path) },
     { label: 'Open in Side Peek', run: () => navigate(path, true, '', false, 'sidebar') },
+    canPromote(path) ? { label: 'New Subpage', run: () => newSubpage(path) } : null,
     ...shared, { label: 'Duplicate', run: () => duplicate(path) },
     { label: 'Delete', danger: true, run: () => deleteEntry(path, false) },
   ]
 }
 
 function pageMenu(path, peek = false) {
-  if (entry(path)?.kind !== 'file') return menu(path, true)
+  if (!pagePath(path)) return menu(path, true)
   const view = peek ? previewView : pageView
   return [
     { label: 'Print / Save as PDF', run: () => printPage(view) },
@@ -422,7 +463,7 @@ function pageMenu(path, peek = false) {
     { label: view?.editor.session?.rawMode ? 'Return to Live Blocks' : 'Edit Raw Markdown', run: () => view?.editor.toggleRaw() },
     { label: state().settings.width === 'wide' ? 'Page Width: Standard' : 'Page Width: Wide', run: () =>
       settings({ width: state().settings.width === 'wide' ? 'standard' : 'wide' }) },
-    ...menu(path, false).filter(action => action && action.label !== 'Open' && (!peek || action.label !== 'Open in Side Peek')),
+    ...menu(path, Boolean(entry(path)?.bundle)).filter(action => action && action.label !== 'Open' && (!peek || action.label !== 'Open in Side Peek')),
   ]
 }
 
@@ -456,8 +497,10 @@ function palette(kind) {
     kind: kind === 'quick' ? 'quick_switcher' : kind === 'commands' ? 'command_palette' : 'full_text',
   })
   openPalette(kind, {
-    docs: () => commands.docs(), entries: () => flatten(state().tree.entries).filter(item => item.name !== '_view.yaml').map(item => entry(item.path)),
-    entry, recent: () => state().recent, busy: () => state().indexBusy, hints: () => state().settings.shortcutHints, pretty: prettyName,
+    docs: () => commands.docs(), entries: () => flatten(state().tree.entries)
+      .filter(item => item.name !== '_view.yaml' && commands.route(item.path) === item.path).map(item => entry(item.path)),
+    entry: path => entry(commands.route(path)), recent: () => state().recent.map(path => commands.route(path)),
+    busy: () => state().indexBusy, hints: () => state().settings.shortcutHints, pretty: prettyName,
     open: path => navigate(path), find: (path, query) => navigate(path, false, query, true),
     subscribe: listen => store.subscribe((next, previous) => {
       if (next.metadata !== previous.metadata || next.indexBusy !== previous.indexBusy || next.tree !== previous.tree) listen()
@@ -493,7 +536,7 @@ function editorActions(surface = 'page', sourcePath) {
     sameWorkspace: () => state().workspace?.adapter === adapter,
     navigate: (path, asPeek = false, anchor = '', search = false) => navigate(path, asPeek, anchor, search, asPeek ? 'link' : ''),
     editState: (path, index, conflict) => commands.setEditState(path, index, conflict),
-    image: path => commands.image(path), pickIcon, suggestions, menu: openMenu,
+    image: path => commands.image(path), pickIcon, suggestions, menu: openMenu, newSubpage,
     resolveWiki: (target, from) => commands.resolveWiki(target, from),
     backlinks: path => commands.backlinksOf(path),
     missingWiki: (link, trigger) => {
@@ -526,7 +569,8 @@ function folderActions() {
   return {
     dispatch, entry, children, pretty: prettyName, pickIcon,
     navigate, peek: (path, source = 'board') => navigate(path, true, '', false, source), addBoard: (path, trigger) => { void addBoard(path, trigger).catch(report) },
-    newPage, createPage, openNewPage, nameDialog: modals.nameDialog, filter: modals.filterDialog, fields: modals.fieldDialog, suggestions,
+    newPage, createPage, openNewPage, writePage: path => { void writeFolderPage(path).catch(report) },
+    nameDialog: modals.nameDialog, filter: modals.filterDialog, fields: modals.fieldDialog, suggestions,
     visible: paths => {
       folderVisible = paths
       scheduledChrome()
@@ -545,9 +589,9 @@ function mount(workspace) {
   const sidebar = createSidebar({
     entry, pretty: prettyName, folder: activeFolder, settings, install: installButton, quick: () => palette('quick'),
     openSettings, shortcuts: openShortcuts, workspaceMenu, reconnect: () => { void reconnect() },
-    navigate, peek: path => navigate(path, true, '', false, 'sidebar'), rename, move, expand: expanded,
+    navigate, peek: path => navigate(path, true, '', false, 'sidebar'), rename, move, nest, expand: expanded,
     sort: sort => commands.folderPreferences({ sort }),
-    newPage, newFolder, newBoard, delete: deleteEntry, menu,
+    newPage, newSubpage, newFolder, newBoard, delete: deleteEntry, menu,
     collapseAll: () => commands.folderPreferences({ expandedFolders: new Set() }),
   })
   const main = h('main', { class: 'content-scroll', tabindex: '0', 'aria-label': 'Workspace content' })
@@ -568,14 +612,16 @@ function layout() {
   ui.shell.style.setProperty('--sidebar-width', settings.sidebarWidth + 'px')
   if (settings.peekWidth) ui.shell.style.setProperty('--peek-width', settings.peekWidth + 'px')
   else ui.shell.style.removeProperty('--peek-width')
-  const mainFile = entry(activePath)?.kind === 'file'
-  const mainKey = (mainFile ? 'file:' : 'folder:') + activePath
+  const mainFile = pagePath(activePath)
+  const peekFile = pagePath(peekPath)
+  const mainKey = mainFile ? 'file:' + activePath + ':' + mainFile : 'folder:' + activePath
+  const peekKey = peekFile && peekPath + ':' + peekFile
   if (lastContent !== mainKey) {
     pageView?.forget()
     pageView = folderView = null
     folderVisible = []
     if (mainFile) {
-      pageView = new PageView(activePath, editorActions('page', activePath))
+      pageView = new PageView(mainFile, editorActions('page', mainFile), entry(activePath)?.bundle ? activePath : '')
       ui.main.replaceChildren(pageView.element)
     } else {
       folderView = new FolderView(activePath, folderActions())
@@ -587,16 +633,20 @@ function layout() {
     ui.main.scrollTop = 0
     lastContent = mainKey
   }
-  if (lastPeek !== peekPath) {
+  if (lastPeek !== peekKey) {
     previewView?.forget()
-    previewView = peekPath ? new PageView(peekPath, editorActions('side_peek', peekPath)) : null
+    previewView = peekFile ? new PageView(peekFile, editorActions('side_peek', peekFile), entry(peekPath)?.bundle ? peekPath : '') : null
     ui.peek.scroll.replaceChildren(...(previewView ? [previewView.element] : []))
     ui.peek.scroll.scrollTop = 0
-    lastPeek = peekPath
-    ui.peek.root.hidden = !peekPath
+    lastPeek = peekKey
+    ui.peek.root.hidden = !peekFile
   }
-  pageView?.update(current.openDocuments.get(activePath), settings.width, current.linkVersion, current.wikiVersion)
-  previewView?.update(current.openDocuments.get(peekPath), settings.width, current.linkVersion, current.wikiVersion)
+  for (const [view, route] of [[pageView, activePath], [previewView, peekPath]]) {
+    if (!view) continue
+    const doc = current.openDocuments.get(view.path)
+    view.update(view.bundlePath && doc && !doc.named && !doc.error ? { ...doc, title: entry(route).title } : doc,
+      settings.width, current.linkVersion, current.wikiVersion)
+  }
   updateOutline()
   refreshWatch()
   scrollPending()
@@ -645,7 +695,7 @@ document.addEventListener('pointerdown', event => {
 
 function refreshWatch() {
   const { activePath, peekPath } = state()
-  const folder = folderView ? (activePath ? activePath + '/' : '') + '_view.yaml' : ''
+  const viewConfig = path => !path ? '_view.yaml' : entry(path)?.kind === 'directory' ? path + '/_view.yaml' : ''
   const view = ui?.main
   const onscreen = view ? [...view.querySelectorAll('.board-card .card-main, .entry-button')].filter(item => {
     const rect = item.getBoundingClientRect()
@@ -653,7 +703,7 @@ function refreshWatch() {
     return rect.bottom >= container.top && rect.top <= container.bottom && rect.right >= container.left && rect.left <= container.right
   }) : []
   const visible = onscreen.map(item => item.dataset.path).filter(Boolean)
-  commands.watch([...new Set([isPage(activePath) ? activePath : '', peekPath, folder, ...visible])])
+  commands.watch([...new Set([pagePath(activePath), pagePath(peekPath), viewConfig(activePath), peekPath && viewConfig(peekPath), ...visible.map(pagePath)])])
 }
 
 let previousChrome
@@ -665,17 +715,22 @@ function scheduledChrome() {
     if (!state().workspace || !ui || mounting) return
     const current = state()
     const prior = previousChrome
+    if (pagePath(current.activePath) !== pageView?.path || pagePath(current.peekPath) !== previewView?.path) layout()
+    for (const view of [pageView, previewView]) {
+      if (view?.bundlePath) view.updateSubpages(children(view.bundlePath))
+    }
     ui.sidebar.update(current, prior)
     if (!prior || prior.activePath !== current.activePath || prior.settings !== current.settings ||
       prior.peekPath !== current.peekPath || prior.openDocuments !== current.openDocuments ||
       prior.history !== current.history || prior.tree.favorites !== current.tree.favorites ||
-      prior.metadata.get(current.activePath) !== current.metadata.get(current.activePath)) {
+      prior.metadata !== current.metadata || prior.tree.entries !== current.tree.entries) {
       const previousLabel = ui.toolbar.contains(document.activeElement) && document.activeElement.getAttribute('aria-label')
       ui.toolbar.replaceChildren(...topbar(current, { entry, history: step => { void go(step) }, navigate,
         favorite, toggleSidebar, pageMenu, outline: outlineTarget() ? toggleOutline : null }))
       if (previousLabel) [...ui.toolbar.querySelectorAll('[aria-label]')].find(item => item.getAttribute('aria-label') === previousLabel)?.focus({ preventScroll: true })
     }
-    ui.peek.update(current.peekPath, current, folderVisible.length ? folderVisible : commands.childPages(dirname(current.peekPath)).map(item => item.path))
+    ui.peek.update(previewView ? current.peekPath : '', current,
+      folderVisible.length ? folderVisible : children(dirname(current.peekPath)).filter(item => pagePath(item.path)).map(item => item.path))
     previousChrome = current
     if (folderView && (!previousFolder || previousFolder.view !== folderView ||
       previousFolder.metadata !== current.metadata || previousFolder.entries !== current.tree.entries)) {

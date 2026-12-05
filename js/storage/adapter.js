@@ -5,6 +5,11 @@ export const basename = path => path.split('/').at(-1) || ''
 export const dirname = path => path.slice(0, Math.max(0, path.lastIndexOf('/')))
 export const join = (folder, name) => folder ? folder + '/' + name : name
 export const isPage = path => /\.md$/i.test(path)
+export const indexPath = folder => join(folder, 'index.md')
+export const isBundleIndex = path => Boolean(dirname(path)) && /^index\.md$/i.test(basename(path))
+export const canPromote = path => isPage(path) && !/^index\.md$/i.test(basename(path)) && !/^readme\.md$/i.test(path)
+export const folderForPage = path => path.replace(/\.md$/i, '')
+export const isSystemFile = name => /^(?:\.ds_store|thumbs\.db)$/i.test(name)
 export const isWithin = (path, folder) => path === folder || path.startsWith(folder + '/')
 export const notFound = path => new DOMException(`Entry no longer exists: ${path}`, 'NotFoundError')
 export const exists = path => new DOMException(`An entry already exists at ${path}.`, 'InvalidModificationError')
