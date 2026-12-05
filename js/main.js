@@ -1,7 +1,7 @@
 import { bucketCount, setTelemetry, track, trackSessionOnce } from './analytics.js'
 import { createStore, load, persist, settingsAction } from './state/store.js'
 import { WorkspaceCommands } from './state/commands.js'
-import { bindGlobal } from './state/shortcuts.js'
+import { bindGlobal, pressed } from './state/shortcuts.js'
 import { chooseDirectory, FsAccessAdapter, queryDirectory, recentDirectories, rememberDirectory, removeRecentDirectory, requestDirectory, supportsDisk } from './storage/fsAdapter.js'
 import { demoWorkspace } from './storage/memoryAdapter.js'
 import { basename, dirname, flatten, isPage, pathParts, prettyName } from './storage/adapter.js'
@@ -296,11 +296,25 @@ document.addEventListener('visibilitychange', () => {
 
 function newPage(folder = activeFolder(), trigger) {
   modals.nameDialog('New Page', 'Page title', '', async title => {
-    if (!await flushEditors()) throw new Error('Resolve the open edit before creating a page.')
-    const path = await dispatch({ type: 'createPage', folder, title })
-    await navigate(path)
+    const path = await createPage(folder, title)
+    await openNewPage(path)
     announce('Page created')
   }, trigger, 'Create page')
+}
+
+async function createPage(folder, title, properties) {
+  if (!await flushEditors()) throw new Error('Resolve the open edit before creating a page.')
+  return dispatch({ type: 'createPage', folder, title, properties })
+}
+
+async function openNewPage(path, asPeek = false) {
+  if (!await navigate(path, asPeek, '', false, asPeek ? 'board' : '')) return
+  const view = asPeek ? previewView : pageView
+  // In the modal flow, let the dialog close and finish its focus restoration first.
+  requestAnimationFrame(() => {
+    if (view?.element.isConnected && view.path === path && view.doc?.blocks?.length === 0
+      && !view.editor.session && !document.querySelector('dialog[open]')) void view.editor.activateNew().catch(report)
+  })
 }
 
 function newFolder(folder = activeFolder(), trigger) {
@@ -473,8 +487,10 @@ function palette(kind) {
 }
 
 function editorActions(surface = 'page', sourcePath) {
+  const adapter = state().workspace.adapter
   return {
     surface, dispatch,
+    sameWorkspace: () => state().workspace?.adapter === adapter,
     navigate: (path, asPeek = false, anchor = '', search = false) => navigate(path, asPeek, anchor, search, asPeek ? 'link' : ''),
     editState: (path, index, conflict) => commands.setEditState(path, index, conflict),
     image: path => commands.image(path), pickIcon, suggestions, menu: openMenu,
@@ -510,7 +526,7 @@ function folderActions() {
   return {
     dispatch, entry, children, pretty: prettyName, pickIcon,
     navigate, peek: (path, source = 'board') => navigate(path, true, '', false, source), addBoard: (path, trigger) => { void addBoard(path, trigger).catch(report) },
-    newPage, nameDialog: modals.nameDialog, filter: modals.filterDialog, fields: modals.fieldDialog, suggestions,
+    newPage, createPage, openNewPage, nameDialog: modals.nameDialog, filter: modals.filterDialog, fields: modals.fieldDialog, suggestions,
     visible: paths => {
       folderVisible = paths
       scheduledChrome()
@@ -530,6 +546,7 @@ function mount(workspace) {
     entry, pretty: prettyName, folder: activeFolder, settings, install: installButton, quick: () => palette('quick'),
     openSettings, shortcuts: openShortcuts, workspaceMenu, reconnect: () => { void reconnect() },
     navigate, peek: path => navigate(path, true, '', false, 'sidebar'), rename, move, expand: expanded,
+    sort: sort => commands.folderPreferences({ sort }),
     newPage, newFolder, newBoard, delete: deleteEntry, menu,
     collapseAll: () => commands.folderPreferences({ expandedFolders: new Set() }),
   })
@@ -729,9 +746,8 @@ bindGlobal({
 })
 
 document.addEventListener('keydown', event => {
-  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'a' || typing(event.target)
-    || event.defaultPrevented || document.querySelector('dialog[open]')) return
-  const owner = previewView?.element.contains(event.target) ? previewView : pageView
+  if (!pressed(event, 'selectPage') || typing(event.target) || document.querySelector('dialog[open]')) return
+  const owner = ui?.peek.scroll.contains(event.target) ? previewView : ui?.main.contains(event.target) ? pageView : null
   if (owner?.doc && !owner.editor.session && !event.target.closest?.('nav,button')) {
     event.preventDefault()
     owner.editor.selectPage()

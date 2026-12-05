@@ -37,7 +37,7 @@ export const shortcuts = [
   entry('slash', 'Open block insertion menu', '/', 'Editing', { scope: 'editor' }),
   entry('blockUp', 'Move block up', 'ArrowUp', 'Editing', { alt: true, shift: true, scope: 'editor' }),
   entry('blockDown', 'Move block down', 'ArrowDown', 'Editing', { alt: true, shift: true, scope: 'editor' }),
-  entry('selectPage', 'Select Markdown page body', 'a', 'Editing', { mod: true, scope: 'canvas' }),
+  entry('selectPage', 'Select block, then press again for full page body', 'a', 'Editing', { mod: true, scope: 'canvas' }),
   entry('escape', 'Close the active layer or Side Peek', 'Escape', 'Navigation'),
   entry('boardPeek', 'Open a board card in Side Peek', 'Enter', 'Boards & Views', { scope: 'card' }),
   entry('boardPrevious', 'Focus the previous board card (Vim)', 'k', 'Boards & Views', { scope: 'card' }),

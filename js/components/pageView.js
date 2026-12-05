@@ -71,6 +71,9 @@ export class PageView {
     this.element.classList.toggle('wide', width === 'wide')
     const previous = this.doc
     this.doc = doc
+    this.header.classList.toggle('is-empty-page', doc?.blocks?.length === 0)
+    this.header.classList.toggle('no-properties', Boolean(doc?.properties) &&
+      !Object.keys(doc.properties).some(key => key !== 'title' && key !== 'icon'))
     if (!doc) {
       if (!previous) this.header.replaceChildren(h('p', { class: 'muted' }, 'Opening page…'))
       return

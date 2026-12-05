@@ -1,12 +1,12 @@
 export function h(tag, attributes, ...children) {
   const node = document.createElement(tag)
   for (const [key, value] of Object.entries(attributes || {})) {
-    if (value == null || value === false) continue
+    if (value == null || (value === false && key !== 'draggable')) continue
     if (key === 'class') node.className = value
     else if (key.startsWith('on') && typeof value === 'function') node.addEventListener(key.slice(2).toLowerCase(), value)
     else if (key === 'dataset') Object.assign(node.dataset, value)
     else if (key === 'style') Object.assign(node.style, value)
-    else if (key === 'value' || key === 'checked' || key === 'selected') node[key] = value
+    else if (key === 'value' || key === 'checked' || key === 'selected' || key === 'draggable') node[key] = value
     else node.setAttribute(key, value === true ? '' : value)
   }
   for (const child of children.flat(Infinity)) {
@@ -26,14 +26,19 @@ export function announce(text) {
 }
 
 let toastTimer
-export function showToast(text, { error = false } = {}) {
+export function showToast(text, { error = false, action } = {}) {
   const region = document.querySelector('#toast')
-  region.textContent = text
+  region.replaceChildren(text)
+  if (action) region.append(h('button', { type: 'button', class: 'toast-action', onClick: () => {
+    clearTimeout(toastTimer)
+    region.hidden = true
+    attempt(action.run)()
+  } }, action.label))
   region.hidden = false
   region.classList.toggle('error', error)
   clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => { region.hidden = true }, 3400)
-  announce(text)
+  toastTimer = setTimeout(() => { region.hidden = true }, action ? 8000 : 3400)
+  announce(action ? text + '. ' + action.label + ' available.' : text)
 }
 
 export function report(error) { showToast(error?.message || String(error), { error: true }) }
@@ -74,7 +79,7 @@ export function openMenu(anchor, items, point) {
   let index = 0
   const options = items.filter(Boolean)
   const buttons = options.filter(item => !item.separator).map((item, position) => h('button', {
-    type: 'button', role: item.checked == null ? 'menuitem' : 'menuitemradio', tabindex: '-1',
+    type: 'button', role: item.role || (item.checked == null ? 'menuitem' : 'menuitemradio'), tabindex: '-1',
     'aria-checked': item.checked == null ? null : String(item.checked),
     id: `menu-option-${position}`, class: item.danger ? 'danger-text' : '',
     disabled: item.disabled, onClick: () => { closeMenu(); attempt(item.run)() },

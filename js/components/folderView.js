@@ -321,14 +321,17 @@ export class FolderView {
         if (!title.value.trim() || title.readOnly) return
         title.readOnly = true
         try {
-          const path = await this.actions.dispatch({ type: 'createPage', folder: this.path, title: title.value, properties })
+          const path = await this.actions.createPage(this.path, title.value, properties)
           cancel()
           this.update()
           if (card) {
             track('folio_view_used', { view: 'board', action: 'card_created' })
-            if (this.element.isConnected) await this.actions.peek(path, 'board')
+            if (this.element.isConnected) await this.actions.openNewPage(path, true)
             announce('Card created')
-          } else announce('Page created')
+          } else {
+            if (this.element.isConnected) await this.actions.openNewPage(path)
+            announce('Page created')
+          }
         } catch (error) { title.readOnly = false; title.focus(); report(error) }
       }, onKeyDown: event => {
         if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (!title.readOnly) cancel(true) }

@@ -11,6 +11,7 @@ import { h, report, showToast } from '../ui/dom.js'
 import { iconButton } from '../ui/icons.js'
 import { pressed } from '../state/shortcuts.js'
 
+const emptyPrompt = 'Start writing, or type / for blocks…'
 const templates = [
   ['Heading 1', 'h1 title', '# '], ['Heading 2', 'h2 heading', '## '], ['Heading 3', 'h3 heading', '### '],
   ['Bullet list', 'bullet ul', '- '], ['Numbered list', 'number ol', '1. '], ['To-do list', 'todo checklist', '- [ ] '],
@@ -131,13 +132,25 @@ export class BlockEditor {
     this.uid = 'editor-' + ++editorSequence
     this.element = h('div', { class: 'block-canvas', tabindex: '0', 'aria-label': 'Markdown page body' })
     this.blobs = new Map()
+    this.selectionListeners = new AbortController()
+    const listenerOptions = { signal: this.selectionListeners.signal }
+    document.addEventListener('selectionchange', () => { this.hasFullSelection() }, listenerOptions)
+    document.addEventListener('pointerdown', () => { this.fullSelection = false }, listenerOptions)
     this.element.addEventListener('copy', event => {
-      if (this.doc) copySelection(event, this.element, this.doc, this.fullSelection)
-      this.fullSelection = false
+      if (this.doc) copySelection(event, this.element, this.doc, this.hasFullSelection())
     })
-    this.element.addEventListener('pointerdown', () => { this.fullSelection = false })
+    this.element.addEventListener('cut', event => {
+      if (!this.hasFullSelection() || !copySelection(event, this.element, this.doc, true)) return
+      void this.clearBody().catch(report)
+    })
     this.element.addEventListener('keydown', event => {
-      if (!this.session && pressed(event, 'selectPage')) { event.preventDefault(); this.selectPage() }
+      if (event.defaultPrevented || this.session || event.isComposing) return
+      if (pressed(event, 'selectPage')) { event.preventDefault(); this.selectPage(); return }
+      if (['Backspace', 'Delete'].includes(event.key) && !event.altKey && !event.ctrlKey && !event.metaKey
+        && !event.shiftKey && this.hasFullSelection()) {
+        event.preventDefault()
+        void this.clearBody().catch(report)
+      }
     })
     this.element.addEventListener('paste', event => {
       if (event.defaultPrevented || this.session || !event.clipboardData || !this.doc) return
@@ -154,16 +167,52 @@ export class BlockEditor {
     return Boolean(this.session && (this.session.conflict || this.session.input.value !== this.session.saved))
   }
 
+  hasFullSelection() {
+    if (!this.fullSelection) return false
+    const selection = getSelection()
+    const range = selection?.rangeCount && selection.getRangeAt(0)
+    if (this.session || !range || range.collapsed || !this.element.contains(range.startContainer)
+      || !this.element.contains(range.endContainer) || this.selectedRange !== range
+      || range.startContainer !== this.selectedStart || range.endContainer !== this.selectedEnd
+      || range.startOffset !== 0 || range.endOffset !== this.selectedEnd.childNodes.length) this.fullSelection = false
+    return this.fullSelection
+  }
+
   selectPage() {
     const rows = [...this.element.querySelectorAll('[data-block-content]')]
     if (!rows.length) return
+    this.element.focus({ preventScroll: true })
     const range = document.createRange()
     range.setStart(rows[0], 0)
     range.setEnd(rows.at(-1), rows.at(-1).childNodes.length)
     const selection = getSelection()
     selection.removeAllRanges()
     selection.addRange(range)
+    this.selectedRange = selection.getRangeAt(0)
+    this.selectedStart = rows[0]
+    this.selectedEnd = rows.at(-1)
     this.fullSelection = true
+  }
+
+  async clearBody() {
+    const doc = this.doc
+    if (!doc?.frontmatter?.body) return
+    this.fullSelection = false
+    getSelection()?.removeAllRanges()
+    // Preserve the original delimiter, YAML, line endings, and any UTF-8 BOM.
+    const prefix = doc.raw.slice(0, doc.frontmatter.offset)
+    const save = (base, content) => this.actions.dispatch({ type: 'saveRawFile', path: this.path, base, content })
+    const result = await save(doc.raw, prefix)
+    if (result.conflict) throw new Error('The page changed on disk. Select the current body to clear it.')
+    showToast('Cleared page body', { action: { label: 'Undo', run: async () => {
+      if (!this.actions.sameWorkspace()) throw new Error('Switch back to this workspace before undoing the clear.')
+      if (!this.destroyed && (this.dirty || !await this.flush(true))) throw new Error('Finish the current edit before undoing the clear.')
+      if (!this.actions.sameWorkspace()) throw new Error('The workspace changed before the body could be restored.')
+      const restored = await save(prefix, doc.raw)
+      if (restored.conflict) throw new Error('Cannot undo: this page changed after it was cleared.')
+      showToast('Restored page body')
+    } } })
+    if (!this.destroyed && !this.session) await this.activateNew()
   }
 
   async copy() {
@@ -323,7 +372,7 @@ export class BlockEditor {
       ;(precedes ? before : after).append(this.row(block, index, ids))
     })
     const end = h('button', { class: 'trailing-block', type: 'button', 'data-chrome': '',
-      onClick: () => { void this.activateNew().catch(report) } }, 'Click to add a block');
+      onClick: () => { void this.activateNew().catch(report) } }, doc.blocks.length ? 'Click to add a block' : emptyPrompt);
     (session ? after : before).append(end)
     if (!session) {
       this.element.replaceChildren(before)
@@ -371,6 +420,7 @@ export class BlockEditor {
   begin(options) {
     const input = h('textarea', { class: options.rawMode ? 'raw-input' : 'block-input', rows: '1',
       'aria-label': options.rawMode ? 'Raw Markdown' : 'Edit ' + options.kind + ' block',
+      placeholder: options.insertion && options.kind === 'paragraph' ? emptyPrompt : null,
       spellcheck: options.kind !== 'code' && !options.rawMode ? 'true' : 'false', value: options.value })
     const row = h('section', { class: 'md-block editing', dataset: { kind: options.kind, level: options.level || '' } }, input)
     const session = { ...options, saved: options.value, input, row, conflict: null, slash: null }
@@ -533,7 +583,12 @@ export class BlockEditor {
 
   escape() {
     const session = this.session
-    if (!session) return false
+    if (!session) {
+      if (!this.hasFullSelection()) return false
+      this.fullSelection = false
+      getSelection()?.removeAllRanges()
+      return true
+    }
     if (session.slash) { this.closeSlash(session); return true }
     void this.flush(true).then(ok => { if (ok && !this.session) this.element.focus({ preventScroll: true }) })
     return true
@@ -546,6 +601,13 @@ export class BlockEditor {
     if (pressed(event, 'plainPaste')) { session.plainPasteUntil = Date.now() + 1500; return }
     if (pressed(event, 'commit')) { event.preventDefault(); void this.flush(true); return }
     if (session.rawMode) return
+    if (pressed(event, 'selectPage')) {
+      if (input.selectionStart !== 0 || input.selectionEnd !== input.value.length) return
+      event.preventDefault()
+      event.stopPropagation()
+      void this.flush(true).then(ok => { if (ok && !this.destroyed) this.selectPage() }).catch(report)
+      return
+    }
     if (session.slash && ['ArrowUp', 'ArrowDown', 'Enter'].includes(event.key) && !event.shiftKey) {
       event.preventDefault()
       const menu = session.slash
@@ -700,6 +762,7 @@ export class BlockEditor {
   }
 
   destroy() {
+    this.selectionListeners.abort()
     this.destroyed = true
     clearTimeout(this.timer)
     for (const url of this.blobs.values()) URL.revokeObjectURL(url)

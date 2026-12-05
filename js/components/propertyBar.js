@@ -109,7 +109,8 @@ export function propertyBar(doc, actions, expanded, changeExpanded) {
   }
   if (fields.length > 6) container.append(h('button', { class: 'prop-more', type: 'button', onClick: changeExpanded, 'aria-expanded': String(expanded) },
     expanded ? 'Show fewer properties' : `Show all ${fields.length} properties`))
-  container.append(h('button', { class: 'prop-plus reveal', type: 'button', onClick: event => actions.addProperty(doc, event.currentTarget) },
+  container.append(h('button', { class: 'prop-plus reveal', type: 'button', title: 'Add frontmatter properties or tags',
+    onClick: event => actions.addProperty(doc, event.currentTarget) },
     icon('plus', 14), 'Add property'))
   return container
 }

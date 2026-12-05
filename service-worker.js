@@ -1,6 +1,6 @@
 // Bump the shell version when changing a static asset or ES module.
 const prefix = 'folio-' + new URL(self.registration.scope).pathname + '-'
-const current = prefix + 'v2.6'
+const current = prefix + 'v2.7'
 const scoped = path => new URL(path, self.registration.scope).href
 
 const shell = [

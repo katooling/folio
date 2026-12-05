@@ -3,19 +3,56 @@ import { pressed, shortcutHint, tooltip } from '../state/shortcuts.js'
 import { h, openMenu, report, resizeRail, typing } from '../ui/dom.js'
 import { entryIcon, icon, iconButton } from '../ui/icons.js'
 
+const names = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+const sortModes = [
+  ['Name (A → Z)', 'name', 'asc'], ['Name (Z → A)', 'name', 'desc'],
+  ['Modified (Newest first)', 'modified', 'desc'], ['Modified (Oldest first)', 'modified', 'asc'],
+]
+
+function sidebarOrder(entries, metadata, sort) {
+  const { by, direction, foldersFirst } = sort
+  const mtimes = new Map()
+  function newest(entry) {
+    const time = entry.kind === 'file' ? metadata.get(entry.path)?.mtime || 0
+      : (entry.children || []).reduce((latest, child) => Math.max(latest, newest(child)), 0)
+    mtimes.set(entry.path, time)
+    return time
+  }
+  if (by === 'modified') entries.forEach(newest)
+  const sign = direction === 'desc' ? -1 : 1
+  return (a, b) => {
+    if (foldersFirst && a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1
+    const name = names.compare(a.name, b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+    return by === 'name' ? sign * name : sign * (mtimes.get(a.path) - mtimes.get(b.path)) || name
+  }
+}
+
 export function createSidebar(actions) {
   const brand = h('div', { class: 'sidebar-head' })
   const tools = h('div', { class: 'sidebar-tools' })
   const foot = h('div', { class: 'sidebar-foot' })
   const favorites = h('section', { class: 'favorites', 'aria-label': 'Favorites' })
   const tree = h('div', { role: 'tree', 'aria-label': 'File Explorer', tabindex: '-1' })
-  const scroll = h('div', { class: 'tree-scroll' }, favorites, h('h2', { class: 'tree-title' }, 'File Explorer'), tree)
+  const head = h('div', { class: 'tree-head' }, h('h2', { class: 'tree-title' }, 'File Explorer'),
+    iconButton('sort', 'Sort files', event => {
+      const sort = state.tree.sort
+      openMenu(event.currentTarget, [
+        ...sortModes.map(([label, by, direction]) => ({ label, checked: sort.by === by && sort.direction === direction,
+          run: () => actions.sort({ by, direction }) })),
+        { separator: true },
+        { label: 'Keep folders on top', role: 'menuitemcheckbox', checked: sort.foldersFirst,
+          run: () => actions.sort({ foldersFirst: !sort.foldersFirst }) },
+      ])
+    }, { 'aria-haspopup': 'menu', 'aria-expanded': 'false' }))
+  const scroll = h('div', { class: 'tree-scroll' }, favorites, head, tree)
   const rail = h('div', { class: 'resize-rail sidebar-rail', role: 'separator', tabindex: '0',
     'aria-label': 'Resize sidebar', 'aria-orientation': 'vertical', 'aria-valuemin': '220', 'aria-valuemax': '480' })
   const node = h('nav', { class: 'sidebar', 'aria-label': 'Workspace sidebar' }, brand, tools, scroll, foot, rail)
   let focused = ''
   let editing
   let drag
+  let dropTarget
+  let clickTimer
   let state
   const ordered = () => [...tree.querySelectorAll('[role="treeitem"]')]
   const rowOf = path => ordered().find(row => row.dataset.path === path)
@@ -68,11 +105,12 @@ export function createSidebar(actions) {
   }
 
   function renderTree() {
-    if (editing || !state) return
+    if (editing || drag || clickTimer || !state) return
     const { activePath, tree: data } = state
+    const compare = sidebarOrder(data.entries, state.metadata, data.sort)
     const restore = tree.contains(document.activeElement)
     let ordinal = 0
-    const branch = (entries, depth = 1) => entries.filter(entry => entry.name !== '_view.yaml').map(entry => {
+    const branch = (entries, depth = 1) => entries.filter(entry => entry.name !== '_view.yaml').sort(compare).map(entry => {
       const metadata = actions.entry(entry.path)
       const folder = entry.kind === 'directory'
       const expanded = data.expandedFolders.has(entry.path)
@@ -98,14 +136,29 @@ export function createSidebar(actions) {
       }, { class: 'tree-action', tabindex: '-1' })
       row.append(arrow, h('span', { class: 'tree-icon' }, entryIcon(metadata)), h('span', { class: 'tree-label', title: entry.name }, label), plus || '', menu)
       row.addEventListener('click', event => {
-        if (event.target.closest('input,button')) return
+        if (editing || event.target.closest('input,button')) return
+        if (event.detail > 1) return
         focus(entry.path)
-        actions.navigate(entry.path)
+        clearTimeout(clickTimer)
+        if (!event.detail) {
+          clickTimer = undefined
+          actions.navigate(entry.path)
+        } else {
+          clickTimer = setTimeout(() => {
+            clickTimer = undefined
+            if (node.isConnected) {
+              renderTree()
+              if (actions.entry(entry.path)) actions.navigate(entry.path)
+            }
+          }, 475)
+        }
       })
       row.addEventListener('dblclick', event => {
-        if (!folder || event.target.closest('input,button')) return
-        actions.expand(entry.path)
-        focus(entry.path)
+        if (editing || event.target.closest('input,button')) return
+        clearTimeout(clickTimer)
+        clickTimer = undefined
+        if (folder) { actions.expand(entry.path); focus(entry.path) }
+        else rename(entry.path)
       })
       row.addEventListener('contextmenu', event => {
         event.preventDefault()
@@ -115,26 +168,13 @@ export function createSidebar(actions) {
       })
       row.addEventListener('dragstart', event => {
         if (typing(event.target)) { event.preventDefault(); return }
+        clearTimeout(clickTimer)
+        clickTimer = undefined
         drag = entry.path
         event.dataTransfer.setData('application/x-folio-entry', entry.path)
         event.dataTransfer.effectAllowed = 'move'
       })
-      row.addEventListener('dragend', () => { drag = undefined; tree.querySelector('.tree-drop')?.classList.remove('tree-drop') })
-      if (folder) {
-        row.addEventListener('dragover', event => {
-          if (!drag || isWithin(entry.path, drag) || dirname(drag) === entry.path) return
-          event.preventDefault()
-          row.classList.add('tree-drop')
-        })
-        row.addEventListener('dragleave', event => { if (!row.contains(event.relatedTarget)) row.classList.remove('tree-drop') })
-        row.addEventListener('drop', event => {
-          const path = event.dataTransfer.getData('application/x-folio-entry')
-          if (!path || isWithin(entry.path, path) || dirname(path) === entry.path) return
-          event.preventDefault()
-          row.classList.remove('tree-drop')
-          void actions.move(path, join(entry.path, actions.entry(path).name)).then(() => actions.expand(entry.path, true)).catch(report)
-        })
-      }
+      row.addEventListener('dragend', endDrag)
       if (folder && expanded) return [row, h('div', { class: 'tree-group', role: 'group', id: groupId }, branch(entry.children || [], depth + 1))]
       return row
     })
@@ -143,6 +183,50 @@ export function createSidebar(actions) {
     if (first) first.tabIndex = 0
     if (restore) focus(focused)
   }
+
+  function highlight(target) {
+    if (dropTarget === target) return
+    dropTarget?.classList.remove('tree-drop', 'tree-drop-root')
+    dropTarget = target
+    target?.classList.add(target === scroll ? 'tree-drop-root' : 'tree-drop')
+  }
+
+  function endDrag() {
+    highlight(null)
+    if (!drag) return
+    drag = undefined
+    renderTree()
+  }
+
+  function destination(event) {
+    const folder = event.target.closest('.tree-row[data-folder="true"]')
+    const path = folder?.dataset.path || ''
+    return isWithin(path, drag) || dirname(drag) === path ? null
+      : { path, target: folder || (head.contains(event.target) ? head : scroll) }
+  }
+
+  scroll.addEventListener('dragover', event => {
+    if (!drag || !event.dataTransfer.types.includes('application/x-folio-entry')) return
+    const next = destination(event)
+    highlight(next?.target)
+    if (!next) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
+  })
+  scroll.addEventListener('dragleave', event => {
+    if (!dropTarget?.contains(event.relatedTarget)) highlight(null)
+  })
+  scroll.addEventListener('drop', event => {
+    if (!drag || event.dataTransfer.getData('application/x-folio-entry') !== drag) return
+    const next = destination(event)
+    const entry = actions.entry(drag)
+    endDrag()
+    if (!next || !entry) return
+    event.preventDefault()
+    void actions.move(entry.path, join(next.path, entry.name)).then(() => {
+      if (next.path) actions.expand(next.path, true)
+    }).catch(report)
+  })
 
   tree.addEventListener('keydown', event => {
     if (typing(event.target)) return
@@ -195,7 +279,7 @@ export function createSidebar(actions) {
   return {
     node, rename,
     focus: () => focus(focused || state.activePath),
-    update(next, previous) {
+    update(next) {
       const old = state
       state = next
       const { workspace, settings } = state

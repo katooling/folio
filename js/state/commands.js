@@ -25,6 +25,10 @@ export function derive(snapshot) {
 }
 
 const workspaceKey = (id, field) => `workspace:${id}:${field}`
+function sidebarSort(value) {
+  return { by: value?.by === 'modified' ? 'modified' : 'name',
+    direction: value?.direction === 'desc' ? 'desc' : 'asc', foldersFirst: value?.foldersFirst !== false }
+}
 
 export class WorkspaceCommands {
   #store
@@ -89,7 +93,7 @@ export class WorkspaceCommands {
     const saved = key => load(workspaceKey(id, key), [])
     const workspace = { adapter, id, name: adapter.rootName, status: adapter.kind === 'memory' ? 'Demo' : 'Polling' }
     this.#store.setState({
-      workspace, tree: { entries: [], expandedFolders: new Set(saved('expanded')), favorites: saved('favorites') },
+      workspace, tree: { entries: [], expandedFolders: new Set(saved('expanded')), favorites: saved('favorites'), sort: sidebarSort(saved('sort')) },
       openDocuments: new Map(), metadata: new Map(), activePath: '', peekPath: '', recent: saved('recent'),
       history: { stack: [], index: 0 }, locationIntent: null, indexBusy: false,
     })
@@ -148,6 +152,10 @@ export class WorkspaceCommands {
     const id = this.state.workspace.id
     if (patch.expandedFolders) persist(workspaceKey(id, 'expanded'), [...tree.expandedFolders])
     if (patch.favorites) persist(workspaceKey(id, 'favorites'), tree.favorites)
+    if (patch.sort) {
+      tree.sort = sidebarSort({ ...this.state.tree.sort, ...patch.sort })
+      persist(workspaceKey(id, 'sort'), tree.sort)
+    }
     this.#store.setState({ tree })
   }
 

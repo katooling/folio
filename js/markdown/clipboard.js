@@ -197,6 +197,7 @@ export function copySelection(event, canvas, documentState, fullSelection) {
   event.clipboardData.setData('text/plain', all ? documentState.frontmatter.body : markdown)
   event.clipboardData.setData('text/html', cleanHtml(html))
   track('folio_clipboard_used', { action: all ? 'copy_page' : 'copy_selection' })
+  return true
 }
 
 export async function copyPage(canvas, rawBody) {
