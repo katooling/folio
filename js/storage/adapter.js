@@ -33,6 +33,41 @@ export function writableText(path) {
   if (!isPage(path) && basename(path) !== '_view.yaml') throw new Error('Folio edits Markdown and folder view files.')
 }
 
+const imageTypes = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', svg: 'image/svg+xml',
+}
+const imageExtensions = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/svg+xml': 'svg' }
+const extensionOf = name => (name || '').split('.').length > 1 ? name.split('.').at(-1).toLowerCase() : ''
+
+export function isImageFile(file) {
+  return file.type.startsWith('image/') || Object.hasOwn(imageTypes, extensionOf(file.name))
+}
+
+export function clipboardImages(data) {
+  if (!data) return []
+  const files = Array.from(data.files || []).filter(isImageFile)
+  return files.length ? files : Array.from(data.items || []).filter(item => item.kind === 'file')
+    .map(item => item.getAsFile()).filter(file => file && isImageFile(file))
+}
+
+export function checkedImage(blob, extension = extensionOf(blob.name)) {
+  const mime = blob.type.toLowerCase()
+  const type = mime && mime !== 'application/octet-stream' ? mime : imageTypes[extension]
+  if (!Object.hasOwn(imageExtensions, type) || (Object.hasOwn(imageTypes, extension) && imageTypes[extension] !== type)) {
+    throw new Error('Choose a PNG, JPEG, WebP, GIF, or SVG image.')
+  }
+  if (!blob.size) throw new Error('This image file is empty.')
+  if (blob.size > 15 * 1024 * 1024) throw new Error('Images must be 15 MB or smaller.')
+  return { blob: blob.type === type ? blob : blob.slice(0, blob.size, type), extension: imageExtensions[type] }
+}
+
+export function writableAsset(path, blob) {
+  const parts = pathParts(path)
+  const extension = extensionOf(basename(path))
+  if (parts.at(-2) !== 'assets' || !Object.hasOwn(imageTypes, extension)) throw new Error('Choose an image path inside assets/.')
+  return checkedImage(blob, extension).blob
+}
+
 export function slug(text) {
   return text.toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '')
     .replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '').slice(0, 110) || 'untitled'
@@ -86,6 +121,7 @@ export function flatten(entries) {
  * @property {() => Promise<WorkspaceEntry[]>} listTree
  * @property {(path:string) => Promise<Snapshot>} readFile
  * @property {(path:string) => Promise<Blob>} readBlob
+ * @property {(path:string, blob:Blob) => Promise<void>} writeBinary
  * @property {(path:string, content:string, expectedRaw?:string) => Promise<Snapshot>} writeFile
  * @property {(path:string, content:string) => Promise<Snapshot>} createFile
  * @property {(path:string) => Promise<void>} createDirectory

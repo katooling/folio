@@ -26,5 +26,9 @@ export function topbar(state, actions) {
       { class: favorite ? 'starred' : '', 'aria-pressed': String(favorite) }) : null,
     iconButton('more', actions.entry(activePath)?.kind === 'file' ? 'Page menu' : 'Folder menu',
       event => openMenu(event.currentTarget, actions.pageMenu(activePath))),
+    actions.outline ? iconButton('list', 'Outline', actions.outline, {
+      class: 'outline-toggle', title: tooltip('Outline', 'outline', settings),
+      'aria-pressed': String(settings.outlineOpen), 'aria-controls': 'page-outline',
+    }) : null,
   ].filter(Boolean)
 }

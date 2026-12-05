@@ -1,4 +1,4 @@
-import { basename, dirname, diskChanged, exists, isMissing, join, notFound, pathParts, protectedName, sortEntries, visibleName, writableText } from './adapter.js'
+import { basename, dirname, diskChanged, exists, isMissing, join, notFound, pathParts, protectedName, sortEntries, visibleName, writableAsset, writableText } from './adapter.js'
 
 const permission = { mode: 'readwrite' }
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
@@ -25,31 +25,71 @@ function stored(db, key) {
   })
 }
 
-export async function savedDirectory() {
+async function readRecent(db) {
+  const recent = await stored(db, 'recent')
+  if (Array.isArray(recent)) return recent
+  const latest = await stored(db, 'latest')
+  return latest?.handle ? [{ ...latest, name: latest.handle.name, lastOpened: latest.lastOpened || 0 }] : []
+}
+
+export async function recentDirectories() {
   const db = await openDatabase()
-  try { return await stored(db, 'latest') }
+  try { return await readRecent(db) }
   finally { db.close() }
 }
 
-export async function rememberDirectory(handle) {
+async function updateDirectories(update) {
+  if (navigator.locks) return navigator.locks.request('folio-recent-directories', update)
+  return update()
+}
+
+function writeRecent(db, recent, updateKnown) {
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction('handles', 'readwrite')
+    const store = transaction.objectStore('handles')
+    updateKnown?.(store)
+    store.put(recent, 'recent')
+    if (recent.length) store.put(recent[0], 'latest')
+    else store.delete('latest')
+    transaction.oncomplete = resolve
+    transaction.onabort = () => reject(transaction.error)
+  })
+}
+
+export const rememberDirectory = handle => updateDirectories(async () => {
   const db = await openDatabase()
   try {
     const key = 'folders:' + handle.name
-    const known = await stored(db, key) || []
-    const matching = await Promise.all(known.map(entry => handle.isSameEntry(entry.handle).catch(() => false)))
-    const match = known[matching.indexOf(true)]
-    const entry = { handle, id: match?.id || crypto.randomUUID() }
-    await new Promise((resolve, reject) => {
-      const transaction = db.transaction('handles', 'readwrite')
-      const store = transaction.objectStore('handles')
-      if (!match) store.put([...known, entry], key)
-      store.put(entry, 'latest')
-      transaction.oncomplete = resolve
-      transaction.onabort = () => reject(transaction.error)
+    const [recent, known] = await Promise.all([readRecent(db), stored(db, key).then(value => value || [])])
+    const entries = [...recent, ...known]
+    const matches = await Promise.all(entries.map(item => handle.isSameEntry(item.handle).catch(() => false)))
+    const match = entries[matches.indexOf(true)]
+    const entry = { handle, id: match?.id || crypto.randomUUID(), name: handle.name, lastOpened: Date.now() }
+    const next = [entry, ...recent.filter((item, index) => !matches[index] && item.id !== entry.id)].slice(0, 5)
+    await writeRecent(db, next, store => {
+      if (!known.some(item => item.id === entry.id)) store.put([...known, entry], key)
     })
     return entry
   } finally { db.close() }
-}
+})
+
+export const removeRecentDirectory = id => updateDirectories(async () => {
+  const db = await openDatabase()
+  try {
+    const recent = await readRecent(db)
+    const removed = recent.find(item => item.id === id)
+    if (!removed) return recent
+    const next = recent.filter(item => item.id !== id)
+    const key = 'folders:' + removed.name
+    const known = await stored(db, key) || []
+    await writeRecent(db, next, store => {
+      const remaining = known.filter(item => item.id !== id)
+      if (remaining.length) store.put(remaining, key)
+      else store.delete(key)
+    })
+    return next
+  } finally { db.close() }
+})
 
 async function find(directory, name) {
   try { return await directory.getFileHandle(name) }
@@ -144,6 +184,13 @@ export class FsAccessAdapter {
 
   async readBlob(path) { return (await this.#file(path)).getFile() }
 
+  async writeBinary(path, blob) {
+    const data = writableAsset(path, blob)
+    let parent = this.#root
+    for (const part of pathParts(dirname(path))) parent = await parent.getDirectoryHandle(part, { create: true })
+    await this.#createAtomic(parent, path, data)
+  }
+
   async writeFile(path, content, expectedRaw) {
     writableText(path)
     const handle = await this.#file(path)
@@ -160,6 +207,10 @@ export class FsAccessAdapter {
   async createFile(path, content) {
     writableText(path)
     const parent = await directoryAt(this.#root, dirname(path))
+    return snapshot(await this.#createAtomic(parent, path, content), path)
+  }
+
+  async #createAtomic(parent, path, content) {
     const name = basename(path)
     if (await find(parent, name)) throw exists(path)
     const handle = await parent.getFileHandle(name, { create: true })
@@ -172,7 +223,7 @@ export class FsAccessAdapter {
       }
       throw error
     }
-    return snapshot(handle, path)
+    return handle
   }
 
   async createDirectory(path) {

@@ -1,6 +1,6 @@
 export const defaults = {
   theme: 'system', font: 'sans', width: 'standard', shortcutHints: 'always',
-  vimNav: false, telemetry: false, sidebarWidth: 280, sidebarCollapsed: false, peekWidth: null,
+  vimNav: false, telemetry: false, outlineOpen: false, sidebarWidth: 280, sidebarCollapsed: false, peekWidth: null,
 }
 
 export function load(key, fallback) {
@@ -24,6 +24,7 @@ function preferences() {
     shortcutHints: ['always', 'palette', 'off'].includes(stored?.shortcutHints) ? stored.shortcutHints : 'always',
     vimNav: stored?.vimNav === true,
     telemetry: stored?.telemetry === true,
+    outlineOpen: stored?.outlineOpen === true,
     sidebarWidth: Math.min(480, Math.max(220, Number(stored?.sidebarWidth) || defaults.sidebarWidth)),
     sidebarCollapsed: stored?.sidebarCollapsed === true,
     peekWidth: Number(stored?.peekWidth) || null,
@@ -42,6 +43,8 @@ export function createStore() {
     recent: [],
     settings: preferences(),
     indexBusy: false,
+    linkVersion: 0,
+    wikiVersion: 0,
     locationIntent: null,
   }
   const listeners = new Set()

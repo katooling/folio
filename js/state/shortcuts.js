@@ -11,6 +11,7 @@ export const shortcuts = [
   entry('back', 'Go back', '[', 'Navigation', { mod: true }),
   entry('forward', 'Go forward', ']', 'Navigation', { mod: true }),
   entry('settings', 'Settings', ',', 'Navigation', { mod: true }),
+  entry('outline', 'Toggle page outline', 'o', 'Navigation', { mod: true, shift: true }),
   entry('shortcuts', 'Keyboard shortcuts', '?', 'Navigation'),
   entry('stepDown', 'Step to next item (Vim)', 'j', 'Navigation'),
   entry('stepUp', 'Step to previous item (Vim)', 'k', 'Navigation'),

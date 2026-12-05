@@ -1,10 +1,11 @@
-import { basename, dirname, diskChanged, exists, isWithin, notFound, pathParts, sortEntries, visibleName, writableText } from './adapter.js'
+import { basename, dirname, diskChanged, exists, isWithin, notFound, pathParts, sortEntries, visibleName, writableAsset, writableText } from './adapter.js'
 
 export class MemoryAdapter {
   kind = 'memory'
   rootName = 'Demo workspace'
   workspaceId = 'folio-demo-v2'
   #files = new Map()
+  #blobs = new Map()
   #folders = new Set([''])
   #listeners = new Set()
   #clock = Date.now()
@@ -43,12 +44,25 @@ export class MemoryAdapter {
   }
 
   async readBlob(path) {
+    if (this.#blobs.has(path)) return this.#blobs.get(path)
     const { content } = await this.readFile(path)
     return new Blob([content], { type: path.endsWith('.svg') ? 'image/svg+xml' : 'text/plain' })
   }
 
+  async writeBinary(path, blob) {
+    const data = writableAsset(path, blob)
+    const assets = dirname(path)
+    if (!this.#folders.has(dirname(assets))) throw notFound(dirname(assets))
+    if (this.#files.has(assets) || this.#blobs.has(assets)) throw exists(assets)
+    this.#folders.add(assets)
+    this.#available(path)
+    this.#blobs.set(path, data)
+    this.#emit([path])
+  }
+
   async writeFile(path, content, expectedRaw) {
     writableText(path)
+    if (typeof content !== 'string') throw new TypeError('Markdown and view configuration must be text.')
     const current = this.#files.get(path)
     if (!current) throw notFound(path)
     if (current.content === content) return { ...current }
@@ -85,11 +99,14 @@ export class MemoryAdapter {
       if (!this.#folders.has(from)) throw notFound(from)
       const children = [...this.#folders].filter(path => isWithin(path, from))
       const files = [...this.#files].filter(([path]) => isWithin(path, from))
+      const blobs = [...this.#blobs].filter(([path]) => isWithin(path, from))
       const remap = path => to + path.slice(from.length)
       for (const path of children) this.#folders.add(remap(path))
       for (const [path, entry] of files) this.#files.set(remap(path), { ...entry, path: remap(path) })
+      for (const [path, blob] of blobs) this.#blobs.set(remap(path), blob)
       for (const path of children) this.#folders.delete(path)
       for (const [path] of files) this.#files.delete(path)
+      for (const [path] of blobs) this.#blobs.delete(path)
     }
     this.#emit([from, to])
   }
@@ -103,9 +120,11 @@ export class MemoryAdapter {
       if (!this.#folders.has(path)) throw notFound(path)
       const folders = [...this.#folders].filter(entry => isWithin(entry, path))
       const files = [...this.#files.keys()].filter(entry => isWithin(entry, path))
-      if (!recursive && (folders.length > 1 || files.length)) throw new Error('The folder is not empty.')
+      const blobs = [...this.#blobs.keys()].filter(entry => isWithin(entry, path))
+      if (!recursive && (folders.length > 1 || files.length || blobs.length)) throw new Error('The folder is not empty.')
       for (const entry of folders) this.#folders.delete(entry)
       for (const entry of files) this.#files.delete(entry)
+      for (const entry of blobs) this.#blobs.delete(entry)
     }
     this.#emit([path])
   }
@@ -119,7 +138,7 @@ export class MemoryAdapter {
 
   #available(path) {
     if (!this.#folders.has(dirname(path))) throw notFound(dirname(path))
-    if (this.#folders.has(path) || this.#files.has(path)) throw exists(path)
+    if (this.#folders.has(path) || this.#files.has(path) || this.#blobs.has(path)) throw exists(path)
   }
 
   #put(path, content) {
@@ -136,7 +155,7 @@ const guide = `---
 title: Welcome to Folio
 icon: 🌿
 ---
-A quiet place for the Markdown files you already own. Click any block to make it yours, or start with the [Ideas board](./ideas) and the [Architecture notes](./notes/architecture.md).
+A quiet place for the Markdown files you already own. Click any block to make it yours, or start with the [Ideas board](./ideas) and the [[architecture|Architecture notes]].
 
 ## Make yourself at home
 
@@ -164,7 +183,7 @@ console.log(note.title);
 
 ## See what else is here
 
-Try the [Sprint tasks](./tasks), peek at [Map the onboarding journey](./ideas/map-onboarding.md), or open the [Field notebook](./notes/field-notebook.md).
+Try the [Sprint tasks](./tasks), peek at [Map the onboarding journey](./ideas/map-onboarding.md), or open the [[field-notebook|Field Notes]].
 
 ![A green Folio mark with three offset pages](./media/folio-mark.svg)
 `
@@ -184,7 +203,7 @@ export function demoWorkspace() {
     'tasks/draft-release-notes.md': card('Draft release notes', '📝', 'status', 'to-do', 'P0', '- [ ] Check the changelog\n- [ ] Write a short summary', 'due: 2027-01-06\n'),
     'tasks/keyboard-pass.md': card('Keyboard pass', '⌨️', 'status', 'doing', 'P1', '- [ ] Walk through the menus with the keyboard', 'due: 2027-01-09\n'),
     'tasks/close-out.md': card('Close out the pilot', '✅', 'status', 'done', 'P2', '- [x] Collect feedback from pilot readers', 'due: 2027-01-03\n'),
-    'notes/architecture.md': '---\ntitle: Architecture notes\nicon: 🧭\ntags: [design, notes]\n---\nThe **lantern protocol** is our working name for checking a change one step at a time.\n\n## An ordinary folder\n\n> Plain text is a good interface between people and tools.\n\n```bash\npython3 -m http.server 8000\n```\n\nReturn to the [welcome page](../README.md).\n',
+    'notes/architecture.md': '---\ntitle: Architecture notes\nicon: 🧭\ntags: [design, notes]\n---\nThe **lantern protocol** is our working name for checking a change one step at a time.\n\n## An ordinary folder\n\n> [!NOTE]\n> Plain text is a good interface between people and tools.\n\n```bash\npython3 -m http.server 8000\n```\n\n### Notes worth keeping\n\nContinue to [[field-notebook|Field Notes]] or return to [[README|the welcome page]].\n',
     'notes/field-notebook.md': '---\ntitle: Field notebook\nicon: 🍃\nstatus: draft\n---\nSmall observations worth keeping.\n\n- [ ] Look for patterns in the first week\n',
     'notes/research/interviews.md': '---\ntitle: Interview notes\n---\n## Questions\n\nWhat took longer than expected? What would you repeat?\n',
     'media/folio-mark.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 450 120"><rect width="450" height="120" rx="12" fill="#e9efe8"/><path d="M210 31h24v53h-24zM217 27h24v53h-24zM224 23h24v53h-24z" fill="#315c4a" stroke="#e9efe8" stroke-width="2"/></svg>',

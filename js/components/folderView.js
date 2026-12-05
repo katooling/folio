@@ -150,19 +150,17 @@ export class FolderView {
     const groups = new Map(defined.map(column => [column.id, { ...column, value: existing.get(column.id) ?? column.id, pages: [] }]))
     const unassigned = { id: missing, value: undefined, label: 'No ' + fieldName(key), color: 'gray', pages: [] }
     const unexpected = { id: other, value: undefined, label: 'Other ' + fieldName(key), color: 'gray', pages: [] }
-    let hasMissing = !defined.length
     let hasOther = false
     for (const page of all) {
       const value = displayValue(valueOf(page, key))
-      if (!value) hasMissing = true
-      else if (!groups.has(value)) hasOther = true
+      if (value && !groups.has(value)) hasOther = true
     }
     for (const page of visible) {
       const value = displayValue(valueOf(page, key))
       const column = groups.get(value) || (value ? unexpected : unassigned)
       column.pages.push(page)
     }
-    return [...groups.values(), ...(hasMissing ? [unassigned] : []), ...(hasOther ? [unexpected] : [])]
+    return [...groups.values(), unassigned, ...(hasOther ? [unexpected] : [])]
   }
 
   configure(changes) {
@@ -293,7 +291,7 @@ export class FolderView {
       }, { class: 'column-menu' }))
       inside.append(heading)
       if (!collapsed) inside.append(h('div', { class: 'column-cards' }, column.pages.map(page => this.card(page, column, groups, config))),
-        this.inlineNew(column.label, column.value === undefined ? {} : { [config.groupBy]: column.value }))
+        column.id !== other ? this.inlineNew(column.label, column.id === missing ? {} : { [config.groupBy]: column.value }) : null)
       if (column.id !== other) this.columns.set(inside, column)
       tray.append(inside)
     }
@@ -310,23 +308,33 @@ export class FolderView {
     return h('div', { class: 'board-scroll' }, tray)
   }
 
-  inlineNew(label, properties = {}) {
+  inlineNew(label, properties) {
+    const card = properties !== undefined
     const shell = h('div', { class: 'inline-new' })
-    const open = h('button', { type: 'button', class: 'column-new', 'aria-label': 'New page in ' + label, onClick: () => {
-      const title = h('input', { class: 'field', value: '', required: true, placeholder: 'Page title', 'aria-label': 'New page title in ' + label })
-      const cancel = () => { shell.replaceChildren(open); open.focus() }
+    const open = h('button', { type: 'button', class: card ? 'column-new column-add' : 'column-new',
+      'aria-label': (card ? 'Add card in ' : 'New page in ') + label, onClick: () => {
+      const title = h('input', { class: 'field', value: '', required: true, placeholder: card ? 'Card title…' : 'Page title',
+        'aria-label': (card ? 'New card in ' : 'New page title in ') + label })
+      const cancel = (focus = false) => { shell.replaceChildren(open); if (focus) open.focus() }
       const form = h('form', { onSubmit: async event => {
         event.preventDefault()
         if (!title.value.trim() || title.readOnly) return
         title.readOnly = true
         try {
-          await this.actions.dispatch({ type: 'createPage', folder: this.path, title: title.value, properties })
-          shell.replaceChildren(open)
+          const path = await this.actions.dispatch({ type: 'createPage', folder: this.path, title: title.value, properties })
+          cancel()
           this.update()
-          announce('Page created')
+          if (card) {
+            track('folio_view_used', { view: 'board', action: 'card_created' })
+            if (this.element.isConnected) await this.actions.peek(path, 'board')
+            announce('Card created')
+          } else announce('Page created')
         } catch (error) { title.readOnly = false; title.focus(); report(error) }
-      }, onKeyDown: event => { if (event.key === 'Escape') { event.stopPropagation(); cancel() } } },
-      title, iconButton('check', 'Create page', undefined, { type: 'submit' }), iconButton('close', 'Cancel', cancel))
+      }, onKeyDown: event => {
+        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (!title.readOnly) cancel(true) }
+      } }, title, !card ? [iconButton('check', 'Create page', undefined, { type: 'submit' }),
+        iconButton('close', 'Cancel', () => cancel(true))] : null)
+      if (card) title.addEventListener('blur', () => { if (!title.value.trim() && !title.readOnly) cancel() })
       shell.replaceChildren(form)
       title.focus()
     } }, icon('plus', 15), 'New')

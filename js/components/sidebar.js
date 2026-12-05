@@ -1,6 +1,6 @@
 import { dirname, isWithin, join } from '../storage/adapter.js'
 import { pressed, shortcutHint, tooltip } from '../state/shortcuts.js'
-import { attempt, h, openMenu, report, resizeRail, typing } from '../ui/dom.js'
+import { h, openMenu, report, resizeRail, typing } from '../ui/dom.js'
 import { entryIcon, icon, iconButton } from '../ui/icons.js'
 
 export function createSidebar(actions) {
@@ -201,9 +201,10 @@ export function createSidebar(actions) {
       const { workspace, settings } = state
       if (!old || old.workspace?.id !== workspace.id || old.settings.shortcutHints !== settings.shortcutHints) {
         brand.replaceChildren(
-          h('button', { type: 'button', class: 'workspace-name', title: workspace.name, onClick: () => actions.navigate('') },
-            h('span', { class: 'brand-mark' }, icon('mark')), h('span', {}, workspace.name)),
-          iconButton('swap', 'Switch folder', attempt(actions.switchFolder)),
+          h('button', { type: 'button', class: 'workspace-name', title: workspace.name,
+            'aria-label': 'Switch workspace: ' + workspace.name, 'aria-haspopup': 'menu', 'aria-expanded': 'false',
+            onClick: event => openMenu(event.currentTarget, actions.workspaceMenu()) },
+            h('span', { class: 'brand-mark' }, icon('mark')), h('span', {}, workspace.name), icon('down', 14)),
         )
         tools.replaceChildren(
           h('button', { type: 'button', class: 'sidebar-quick', title: tooltip('Quick switcher', 'quick', settings), onClick: actions.quick },

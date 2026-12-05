@@ -6,6 +6,7 @@ import { parseBlocks, marker, tableCells } from './blocks.js'
 import { taskPattern } from './checkbox.js'
 import { linesOf } from './lines.js'
 import { copyCode } from './clipboard.js'
+import { codeSpan, linkSyntax, wikiSyntax } from './links.js'
 
 export function safeUrl(value) {
   const url = value.trim()
@@ -33,6 +34,27 @@ function makeLink(href, label, context) {
   return h('a', { href: url }, label)
 }
 
+function makeWikilink(link, context) {
+  const path = context.resolveWiki?.(link.target, context.path)
+  const anchor = link.heading ? slug(link.heading) : ''
+  if (path) {
+    const href = './?path=' + encodeURIComponent(path) + (anchor ? '#' + encodeURIComponent(anchor) : '')
+    return h('a', { class: 'wikilink', href, onClick: context.navigate ? event => {
+      event.preventDefault()
+      context.navigate(path, event.metaKey || event.ctrlKey, anchor)
+    } : undefined }, link.label)
+  }
+  if (!context.missingWiki || context.semantic) return h('span', {}, link.label)
+  const open = event => {
+    event.preventDefault()
+    Promise.resolve(context.missingWiki(link, event.currentTarget)).catch(report)
+  }
+  return h('a', { class: 'wikilink wikilink-missing', role: 'button', tabindex: '0',
+    title: 'Page not found: ' + link.target, onClick: open,
+    onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') open(event) },
+  }, link.label)
+}
+
 function makeImage(href, label, context) {
   const url = safeUrl(href)
   const local = url && linkTarget(context.path || '', url)
@@ -42,32 +64,6 @@ function makeImage(href, label, context) {
   const img = h('img', { alt: label, decoding: 'async', loading: 'lazy' })
   void context.image(local, img).catch(() => { img.classList.add('image-missing') })
   return img
-}
-
-function linkSyntax(text, index) {
-  const img = text[index] === '!'
-  const start = index + (img ? 2 : 1)
-  if (img && text[index + 1] !== '[') return
-  let nested = 0
-  let close = start
-  for (; close < text.length && close - start < 1000; close++) {
-    if (text[close] === '\\') close++
-    else if (text[close] === '[') nested++
-    else if (text[close] === ']') { if (!nested) break; nested-- }
-  }
-  if (text.slice(close, close + 2) !== '](') return
-  let end = close + 2
-  let parentheses = 0
-  for (; end < text.length && end - close < 2500; end++) {
-    if (text[end] === '\\') end++
-    else if (text[end] === '(') parentheses++
-    else if (text[end] === ')') { if (!parentheses) break; parentheses-- }
-  }
-  if (text[end] !== ')') return
-  const raw = text.slice(close + 2, end).trim()
-  const target = /^(?:<([^>]+)>|(\S+?))(?:\s+["'][\s\S]*["'])?$/.exec(raw)
-  if (!target) return
-  return { end: end + 1, img, label: text.slice(start, close), href: (target[1] || target[2]).replace(/\\([()])/g, '$1') }
 }
 
 const emphasis = [
@@ -116,20 +112,18 @@ export function inline(text, context = {}, depth = 0, insideLink = false) {
       continue
     }
     if (char === '`') {
-      let endTicks = index + 1
-      while (text[endTicks] === '`') endTicks++
-      const ticks = text.slice(index, endTicks)
-      let end = text.indexOf(ticks, endTicks)
-      while (end >= 0 && (text[end - 1] === '`' || text[end + ticks.length] === '`')) end = text.indexOf(ticks, end + 1)
-      if (end >= 0) {
-        let code = text.slice(endTicks, end).replace(/\r\n?|\n/g, ' ')
-        if (code.startsWith(' ') && code.endsWith(' ') && code.trim()) code = code.slice(1, -1)
-        push(index, end + ticks.length, h('code', {}, code))
-        index = end + ticks.length
+      const span = codeSpan(text, index)
+      if (span.code !== undefined) push(index, span.end, h('code', {}, span.code))
+      index = span.end
+      continue
+    }
+    if (char === '[' && !insideLink) {
+      const link = wikiSyntax(text, index)
+      if (link) {
+        push(index, link.end, makeWikilink(link, context))
+        index = link.end
         continue
       }
-      index = endTicks
-      continue
     }
     if (char === '!' || char === '[') {
       const link = linkSyntax(text, index)

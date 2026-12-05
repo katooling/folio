@@ -2,7 +2,11 @@
 
 A quiet, zero-dependency local Markdown workspace and offline PWA. Click any block to edit it in place, browse folders as Kanban boards, tables, or lists, peek at pages side by side, and keep every file directly in your own local folder as plain `.md` and `_view.yaml`.
 
-**Live app:** https://katooling.github.io/folio/
+**Live app:** [Open Folio](https://katooling.github.io/folio/)
+
+![Folio’s Interactive Demo showing its Markdown editor and outline](./assets/screenshots/page-editor.png)
+
+![The Ideas Holding Tank board with a card open in Side Peek](./assets/screenshots/board-side-peek.png)
 
 ## Features
 
@@ -10,6 +14,10 @@ A quiet, zero-dependency local Markdown workspace and offline PWA. Click any blo
 - **Live per-block editing** — Click any paragraph, heading, list, code block, or table to edit in place with `/` slash commands, drag-reorder, 1-click checkboxes, and a `Cmd/Ctrl+Shift+M` raw Markdown hatch.
 - **Dual-format clipboard** — Copy selections or full pages as both exact Markdown (`text/plain`, excluding frontmatter) and clean semantic HTML (`text/html`). Paste rich HTML to convert cleanly to Markdown, or paste a URL over selected text to wrap it as a link.
 - **Board, Table & List views** — Turn any folder into a drag-and-drop Kanban board, sortable table, or compact list backed by `_view.yaml`, with URL-bound Side Peek (`?peek=`).
+- **Recent workspaces & quick-add cards** — Switch between up to five remembered folders and the Interactive Demo from the sidebar or Command Palette. Use **+ New** inside a board column to set the card’s grouping property and open it in Side Peek.
+- **Local image attachments** — Paste or drop PNG, JPEG, WebP, GIF, or SVG images (up to 15 MB). Folio saves them next to the page in `./assets/` and inserts relative Markdown links.
+- **Wikilinks & backlinks** — Use `[[note]]`, `[[note|label]]`, or `[[note#heading]]`. Related pages appear under **Linked from**, and Cmd/Ctrl-click opens links in Side Peek.
+- **Outline & print/PDF** — Jump between headings using the responsive page outline, or choose **Print / Save as PDF** from the Command Palette or page menu for a clean, light print layout.
 - **IDE sidebar & keyboard navigation** — Resizable file tree, Favorites, portable emoji icons, `Cmd/Ctrl+P` Quick Switcher & `>` Command Palette, `Cmd/Ctrl+Shift+F` full-text search, and optional Vim `J`/`K` navigation.
 - **Zero dependencies & offline PWA** — Pure HTML, CSS, and ES Modules with no build step. Works offline after first load and installs cleanly as a desktop app.
 
@@ -40,6 +48,7 @@ Publish the repository root as a static site on GitHub Pages. The app uses relat
 | Cmd/Ctrl+1 / 2 | Focus the sidebar / canvas |
 | F2 | Rename the focused sidebar entry |
 | Cmd/Ctrl+Shift+M | Toggle whole-file Markdown |
+| Cmd/Ctrl+Shift+O | Toggle the outline on pages with two or more headings |
 | Cmd/Ctrl+, | Settings |
 | ? | Search all shortcuts |
 

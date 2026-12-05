@@ -1,6 +1,6 @@
 // Bump the shell version when changing a static asset or ES module.
 const prefix = 'folio-' + new URL(self.registration.scope).pathname + '-'
-const current = prefix + 'v2.5'
+const current = prefix + 'v2.6'
 const scoped = path => new URL(path, self.registration.scope).href
 
 const shell = [
@@ -11,10 +11,12 @@ const shell = [
   './js/storage/adapter.js', './js/storage/fsAdapter.js', './js/storage/memoryAdapter.js', './js/storage/viewConfig.js',
   './js/markdown/lines.js', './js/markdown/frontmatter.js', './js/markdown/blocks.js', './js/markdown/checkbox.js',
   './js/markdown/edits.js', './js/markdown/renderer.js', './js/markdown/highlight.js', './js/markdown/clipboard.js',
+  './js/markdown/links.js',
   './js/ui/dom.js', './js/ui/icons.js',
   './js/components/welcome.js', './js/components/sidebar.js', './js/components/topbar.js', './js/components/pageView.js',
   './js/components/blockEditor.js', './js/components/propertyBar.js', './js/components/folderView.js',
   './js/components/sidePeek.js', './js/components/commandPalette.js', './js/components/modals.js',
+  './js/components/outline.js',
 ].map(scoped)
 const precached = new Set(shell)
 

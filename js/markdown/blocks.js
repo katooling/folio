@@ -1,5 +1,6 @@
 import { splitFrontmatter } from './frontmatter.js'
 import { endingAfter, lineEnding, linesOf, restoreEndings } from './lines.js'
+import { wikiSyntax } from './links.js'
 
 export const marker = /^([ \t]*)([-*+]|\d+[.)])(?:[ \t]+(.*)|$)/
 const heading = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)/
@@ -24,6 +25,10 @@ export function tableCells(line) {
       else if (ticks === count) ticks = 0
       cell += source.slice(index, end)
       index = end - 1
+    } else if (char === '[' && !ticks) {
+      const wiki = wikiSyntax(source, index)
+      if (wiki) { cell += source.slice(index, wiki.end); index = wiki.end - 1 }
+      else cell += char
     } else if (char === '|' && !ticks) { cells.push(cell.trim()); cell = '' }
     else cell += char
   }
@@ -141,8 +146,9 @@ export function insertBlock(raw, after, value) {
   const parts = splitFrontmatter(raw)
   const blocks = parseBlocks(parts.body)
   if (!blocks.length) {
-    const start = raw.length
-    return { raw: raw + value, range: { start, end: start + value.length } }
+    const separator = parts.offset > 0 && !/(?:\r\n|\n|\r)$/.test(raw) ? eol : ''
+    const start = raw.length + separator.length
+    return { raw: raw + separator + value, range: { start, end: start + value.length } }
   }
   const pivot = blocks[after] || blocks.at(-1)
   const end = parts.offset + pivot.end

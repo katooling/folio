@@ -18,6 +18,7 @@ function codeFence(text) {
 const linkLabel = text => text.replace(/[\[\]\\]/g, '\\$&')
 const linkUrl = url => url.replace(/[()]/g, char => char === '(' ? '%28' : '%29')
 const inlineText = text => text.replace(/[^\S\r\n]+/g, ' ').replace(/([\\`*_~\[\]<>])/g, '\\$1')
+export const imageMarkdown = ({ alt, relativeUrl }) => `![${alt}](${relativeUrl})`
 
 function stringify(node, depth = 0) {
   if (node.nodeType === Node.TEXT_NODE) return inlineText(node.textContent)
@@ -112,7 +113,7 @@ function cleanHtml(fragment) {
     const name = node.localName
     if (skip.has(name) || node.hasAttribute?.('data-chrome')) return
     let target = parent
-    if (semanticTags.has(name)) {
+    if (semanticTags.has(name) && (name !== 'a' || node.hasAttribute('href'))) {
       if (name === 'img') {
         const alt = node.getAttribute('alt') || ''
         const url = safeUrl(node.getAttribute('src') || '')

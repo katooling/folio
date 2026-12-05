@@ -1,11 +1,12 @@
 import { announce, report } from '../ui/dom.js'
-import { basename, dirname, entryName, flatten, isMissing, isPage, isWithin, join, pathParts, prettyName, slug } from '../storage/adapter.js'
+import { basename, checkedImage, dirname, entryName, flatten, isMissing, isPage, isWithin, join, pathParts, prettyName, slug } from '../storage/adapter.js'
 import { parseViewConfig, patchView, presets, serializeView, tint, viewPath } from '../storage/viewConfig.js'
 import { absoluteRange, insertBlock, parseBlocks, reorderBlocks, replaceRange } from '../markdown/blocks.js'
 import { toggleCheckbox } from '../markdown/checkbox.js'
 import { findInsertion, rebaseRange } from '../markdown/edits.js'
 import { parseFrontmatter, patchFrontmatter } from '../markdown/frontmatter.js'
 import { lineEnding, restoreEndings } from '../markdown/lines.js'
+import { createWikilinkResolver, extractLinks, linkReferences } from '../markdown/links.js'
 import { load, persist } from './store.js'
 
 export function derive(snapshot) {
@@ -32,6 +33,13 @@ export class WorkspaceCommands {
   #queue = Promise.resolve()
   #entries = new Map()
   #index = new Map()
+  #resolveWiki = () => undefined
+  #references = new Map()
+  #outgoing = new Map()
+  #incoming = new Map()
+  #dirtyLinks = new Set()
+  #linksScheduled = false
+  #linkTopologyChanged = false
   #pending = new Set()
   #loading = false
   #generation = 0
@@ -51,8 +59,16 @@ export class WorkspaceCommands {
   childPages(folder) { return (folder ? this.#entries.get(folder)?.children || [] : this.state.tree.entries).filter(entry => isPage(entry.path) && entry.kind === 'file') }
   image(path) { return this.#adapter.readBlob(path) }
   parsed(path) { return this.#index.get(path) }
+  resolveWiki(target, from) { return this.#resolveWiki(target, from) }
+  backlinksOf(path) {
+    return [...(this.#incoming.get(path) || [])].flatMap(([from, snippet]) => {
+      const entry = this.getEntry(from)
+      return entry ? [{ ...entry, snippet }] : []
+    }).sort((a, b) => (a.title || a.name).localeCompare(b.title || b.name) || a.path.localeCompare(b.path))
+  }
 
-  async connect(adapter) {
+  async connect(adapter, entries) {
+    await this.#queue
     const generation = ++this.#generation
     ++this.#indexRun
     clearTimeout(this.#eventTimer)
@@ -60,6 +76,12 @@ export class WorkspaceCommands {
     this.#adapter = adapter
     this.#entries.clear()
     this.#index.clear()
+    this.#resolveWiki = () => undefined
+    this.#references.clear()
+    this.#outgoing.clear()
+    this.#incoming.clear()
+    this.#dirtyLinks.clear()
+    this.#linkTopologyChanged = false
     this.#pending.clear()
     this.#loading = false
     this.#readVersions.clear()
@@ -76,21 +98,27 @@ export class WorkspaceCommands {
       this.#store.setState({ workspace: { ...this.state.workspace, status } })
     })
     this.#stop = adapter.subscribeChanges(paths => { if (this.#adapter === adapter) this.#changed(paths) })
-    await this.refreshTree()
+    await this.refreshTree(entries)
   }
 
-  async refreshTree() {
+  async refreshTree(initialEntries) {
     const adapter = this.#adapter
     if (!adapter) return
     const version = ++this.#treeVersion
-    const entries = await adapter.listTree()
+    const entries = initialEntries || await adapter.listTree()
     if (adapter !== this.#adapter || version !== this.#treeVersion) return
+    const priorEntries = this.#entries
     this.#entries = new Map(flatten(entries).map(entry => [entry.path, entry]))
+    const isMarkdown = item => item.kind === 'file' && isPage(item.path)
+    const changed = [...this.#entries.values()].some(item => isMarkdown(item) && priorEntries.get(item.path)?.kind !== 'file')
+      || [...priorEntries.values()].some(item => isMarkdown(item) && this.#entries.get(item.path)?.kind !== 'file')
     const metadata = new Map(this.state.metadata)
     for (const path of metadata.keys()) {
       if (path && !this.#entries.has(path)) { metadata.delete(path); this.#index.delete(path) }
     }
     for (const path of this.#index.keys()) if (!this.#entries.has(path)) this.#index.delete(path)
+    for (const path of this.#references.keys()) if (!this.#entries.has(path)) this.#references.delete(path)
+    if (changed) this.#refreshLinks(true)
     this.#store.setState({ metadata, tree: { ...this.state.tree, entries } })
     this.#enqueue([...this.#entries.values()].filter(entry => entry.kind === 'file' && !this.#index.has(entry.path)).map(entry => entry.path))
   }
@@ -186,6 +214,9 @@ export class WorkspaceCommands {
       case 'openPeek': return this.openPeek(path, command.options)
       case 'closePeek': return this.closePeek()
       case 'saveBlock': return this.#saveBlock(command)
+      case 'saveImage': return this.#saveImage(path, command.file, command.source)
+      case 'appendBlocks': return this.#patch(path, raw =>
+        insertBlock(raw, undefined, restoreEndings('', command.text, lineEnding(raw))))
       case 'saveRawFile': return this.#patch(path, raw => {
         if (raw !== command.base && raw !== command.content) return { conflict: true, disk: raw, range: { start: 0, end: raw.length } }
         return { raw: command.content }
@@ -281,6 +312,27 @@ export class WorkspaceCommands {
     })
   }
 
+  async #saveImage(pagePath, file, source) {
+    if (!isPage(pagePath) || this.#entries.get(pagePath)?.kind !== 'file') throw new Error('Open a Markdown page before adding an image.')
+    const { blob, extension } = checkedImage(file)
+    const folder = join(dirname(pagePath), 'assets')
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')
+    const stem = slug(basename(pagePath).replace(/\.md$/i, '')).slice(0, 44)
+    const caption = (file.name || '').replace(/\.[^.]*$/, '').replace(/[^\p{L}\p{N}\s]/gu, ' ').trim().replace(/\s+/g, ' ').slice(0, 90)
+    const alt = source === 'paste_image' && /^(?:image|clipboard|pasted image)$/i.test(caption)
+      ? 'Screenshot' : caption || (source === 'paste_image' ? 'Screenshot' : 'Image')
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const suffix = crypto.getRandomValues(new Uint16Array(1))[0].toString(16).padStart(4, '0')
+      const filename = `${stem}-${stamp}-${suffix}.${extension}`
+      const path = join(folder, filename)
+      try {
+        await this.#adapter.writeBinary(path, blob)
+        return { path, relativeUrl: './assets/' + encodeURIComponent(filename), alt }
+      } catch (error) { if (error.name !== 'InvalidModificationError') throw error }
+    }
+    throw new Error('Could not find a free image filename. Try again.')
+  }
+
   async #patch(path, transform) {
     for (let attempt = 0; attempt < 2; attempt++) {
       const disk = await this.#adapter.readFile(path)
@@ -313,7 +365,7 @@ export class WorkspaceCommands {
   async #createPage(folder, title, properties = {}, raw) {
     if (!title.trim()) throw new Error('Enter a page title.')
     const root = slug(title)
-    const content = raw ?? patchFrontmatter('', { title: title.trim(), ...properties })
+    const content = raw ?? patchFrontmatter('', { ...properties, title: title.trim() })
     for (let suffix = 1; suffix <= 10000; suffix++) {
       const path = join(folder, root + (suffix === 1 ? '' : '-' + suffix) + '.md')
       try {
@@ -357,6 +409,10 @@ export class WorkspaceCommands {
 
   #forget(path) {
     this.#index.delete(path)
+    if (isPage(path)) {
+      this.#references.delete(path)
+      this.#refreshLinks(true)
+    }
     const metadata = new Map(this.state.metadata)
     const openDocuments = new Map(this.state.openDocuments)
     metadata.delete(basename(path) === '_view.yaml' ? dirname(path) : path)
@@ -394,6 +450,11 @@ export class WorkspaceCommands {
     } else if (isPage(path)) {
       const doc = old?.raw === snapshot.content && old?.mtime === snapshot.lastModified ? old : derive(snapshot)
       this.#index.set(path, doc)
+      if (old?.raw !== doc.raw) {
+        this.#references.set(path, linkReferences(doc))
+        this.#dirtyLinks.add(path)
+        this.#refreshLinks(old?.title !== doc.title)
+      } else if (old?.icon !== doc.icon) this.#refreshLinks()
       if (old !== doc || !metadata.has(path)) update.metadata.set(path, { title: doc.title, icon: doc.icon, properties: doc.properties, mtime: doc.mtime })
       const current = openDocuments.get(path)
       if ((open || current) && (current?.raw !== doc.raw || current?.mtime !== doc.mtime)) {
@@ -403,6 +464,43 @@ export class WorkspaceCommands {
       if (old === doc && !update.openDocuments && metadata.has(path)) return
     }
     this.#store.setState(update)
+  }
+
+  #refreshLinks(topology = false) {
+    this.#linkTopologyChanged ||= topology
+    if (this.#linksScheduled) return
+    this.#linksScheduled = true
+    queueMicrotask(() => {
+      this.#linksScheduled = false
+      const topology = this.#linkTopologyChanged
+      if (topology) {
+        this.#resolveWiki = createWikilinkResolver(this.#entries, this.#index)
+        this.#incoming.clear()
+        this.#outgoing.clear()
+        this.#dirtyLinks = new Set(this.#references.keys())
+        this.#linkTopologyChanged = false
+      }
+      for (const path of this.#dirtyLinks) {
+        for (const target of this.#outgoing.get(path) || []) {
+          const sources = this.#incoming.get(target)
+          sources.delete(path)
+          if (!sources.size) this.#incoming.delete(target)
+        }
+        const doc = this.#index.get(path)
+        if (!doc || !this.#entries.has(path)) { this.#outgoing.delete(path); continue }
+        const links = extractLinks(doc, this.#resolveWiki, this.#references.get(path))
+          .filter(({ targetPath }) => this.#entries.get(targetPath)?.kind === 'file')
+        this.#outgoing.set(path, new Set(links.map(link => link.targetPath)))
+        for (const { targetPath, snippet } of links) {
+          if (!this.#incoming.has(targetPath)) this.#incoming.set(targetPath, new Map())
+          this.#incoming.get(targetPath).set(path, snippet)
+        }
+      }
+      this.#dirtyLinks.clear()
+      this.#store.setState(current => ({
+        linkVersion: current.linkVersion + 1, wikiVersion: current.wikiVersion + Number(topology),
+      }))
+    })
   }
 
   #changed(paths) {

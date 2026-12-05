@@ -1,14 +1,15 @@
 import { absoluteRange } from '../markdown/blocks.js'
 import { track } from '../analytics.js'
-import { copyPage, copySelection, pastedMarkdown } from '../markdown/clipboard.js'
+import { copyPage, copySelection, imageMarkdown, pastedMarkdown } from '../markdown/clipboard.js'
+import { clipboardImages } from '../storage/adapter.js'
 import { findInsertion, rebaseRange } from '../markdown/edits.js'
 import { highlight } from '../markdown/highlight.js'
 import { lineEnding, normalizeLines, restoreEndings } from '../markdown/lines.js'
 import { renderBlock } from '../markdown/renderer.js'
+import { headingAnchors } from '../markdown/links.js'
 import { h, report, showToast } from '../ui/dom.js'
 import { iconButton } from '../ui/icons.js'
 import { pressed } from '../state/shortcuts.js'
-import { slug } from '../storage/adapter.js'
 
 const templates = [
   ['Heading 1', 'h1 title', '# '], ['Heading 2', 'h2 heading', '## '], ['Heading 3', 'h3 heading', '### '],
@@ -139,7 +140,7 @@ export class BlockEditor {
       if (!this.session && pressed(event, 'selectPage')) { event.preventDefault(); this.selectPage() }
     })
     this.element.addEventListener('paste', event => {
-      if (this.session || !event.clipboardData || !this.doc) return
+      if (event.defaultPrevented || this.session || !event.clipboardData || !this.doc) return
       const value = pastedMarkdown(event.clipboardData)
       if (!value) return
       event.preventDefault()
@@ -172,10 +173,16 @@ export class BlockEditor {
     showToast('Copied page as Markdown')
   }
 
-  refresh(doc) {
+  refresh(doc, linkVersion) {
     const previous = this.doc
+    const linksChanged = this.linkVersion !== linkVersion
+    this.linkVersion = linkVersion
     this.doc = doc
-    if (!doc || (previous?.raw === doc.raw && previous?.error === doc.error)) return
+    if (!doc) return
+    if (previous?.raw === doc.raw && previous?.error === doc.error) {
+      if (linksChanged && this.element.querySelector('.wikilink')) this.render()
+      return
+    }
     if (!this.session) { this.render(); return }
     if (this.saving || this.session.rawMode) {
       if (this.session.rawMode && !this.saving && doc.raw !== this.session.base) this.rebase(doc.raw)
@@ -219,6 +226,7 @@ export class BlockEditor {
     content.append(renderBlock(block, {
       path: this.path, highlight,
       headingId: () => ids[index], navigate: this.actions.navigate,
+      resolveWiki: this.actions.resolveWiki, missingWiki: this.actions.missingWiki,
       navigateAnchor: id => this.scrollToAnchor(id),
       toggle: (line, expected) => {
         track('folio_checkbox_toggled', { surface: this.actions.surface || 'page' })
@@ -298,14 +306,7 @@ export class BlockEditor {
     if (session?.rawMode) return
     const oldFocus = document.activeElement
     const focusIndex = oldFocus?.dataset.blockContent
-    const ids = []
-    const slugs = new Map()
-    for (const block of doc.blocks) {
-      const base = block.type === 'heading' ? slug(block.meta.label) : ''
-      const count = slugs.get(base) || 0
-      ids.push(base ? this.uid + '-' + base + (count ? '-' + (count + 1) : '') : '')
-      slugs.set(base, count + 1)
-    }
+    const ids = Object.fromEntries(headingAnchors(doc.blocks).map(({ id, index }) => [index, this.uid + '-' + id]))
     const before = document.createDocumentFragment()
     const after = document.createDocumentFragment()
     const interval = session?.conflict ? session.conflict.range : session?.range
@@ -394,6 +395,12 @@ export class BlockEditor {
       if (!event.clipboardData) return
       const plain = session.plainPasteUntil > Date.now()
       session.plainPasteUntil = 0
+      const files = plain ? [] : clipboardImages(event.clipboardData)
+      if (files.length) {
+        event.preventDefault()
+        if (!session.imageTask) this.pasteImages(session, files)
+        return
+      }
       const selection = input.value.slice(input.selectionStart, input.selectionEnd)
       const text = pastedMarkdown(event.clipboardData, selection, plain || session.rawMode)
       if (!text) return
@@ -409,6 +416,24 @@ export class BlockEditor {
     })
   }
 
+  pasteImages(session, files) {
+    const { input } = session
+    const start = input.selectionStart
+    const end = input.selectionEnd
+    input.readOnly = true
+    session.imageTask = this.actions.saveImages(this.path, files, 'paste_image').then(images => {
+      if (this.session !== session || !images.length) return
+      // Preserve the selection that existed when Paste was invoked, even if
+      // the native write finished after the textarea lost focus.
+      input.setRangeText(images.map(imageMarkdown).join('\n\n'), start, end, 'end')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      this.actions.imagesSaved('paste_image')
+    }).catch(report).finally(() => {
+      input.readOnly = false
+      session.imageTask = null
+    })
+  }
+
   arm() {
     clearTimeout(this.timer)
     this.timer = setTimeout(() => { void this.flush(false).catch(report) }, 500)
@@ -419,6 +444,7 @@ export class BlockEditor {
     if (this.saving) { await this.saving; return this.flush(finish, force) }
     const session = this.session
     if (!session) return true
+    if (session.imageTask) { await session.imageTask; return this.flush(finish, force) }
     if (session.conflict && !force) return false
     const text = session.input.value
     if (text === session.saved && !force) {

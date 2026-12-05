@@ -63,6 +63,7 @@ export function closeMenu(restore = true) {
   floating = undefined
   cleanup()
   menu.remove()
+  if (anchor?.hasAttribute('aria-expanded')) anchor.setAttribute('aria-expanded', 'false')
   if (restore && anchor?.isConnected) anchor.focus({ preventScroll: true })
   return true
 }
@@ -71,19 +72,25 @@ export function openMenu(anchor, items, point) {
   closeMenu(false)
   const menu = h('div', { class: 'menu popup', role: 'menu', tabindex: '0', 'aria-label': 'Actions' })
   let index = 0
-  const buttons = items.filter(Boolean).map((item, position) => h('button', {
-    type: 'button', role: 'menuitem', tabindex: '-1', id: `menu-option-${position}`, class: item.danger ? 'danger-text' : '',
+  const options = items.filter(Boolean)
+  const buttons = options.filter(item => !item.separator).map((item, position) => h('button', {
+    type: 'button', role: item.checked == null ? 'menuitem' : 'menuitemradio', tabindex: '-1',
+    'aria-checked': item.checked == null ? null : String(item.checked),
+    id: `menu-option-${position}`, class: item.danger ? 'danger-text' : '',
     disabled: item.disabled, onClick: () => { closeMenu(); attempt(item.run)() },
     onPointerMove: () => select(position),
-  }, item.label, item.hint ? h('kbd', {}, item.hint) : null))
+  }, item.label, item.checked ? h('span', { class: 'menu-check', 'aria-hidden': 'true' }, '✓')
+    : item.hint ? h('kbd', {}, item.hint) : null))
   const select = position => {
     index = position
     for (const [at, button] of buttons.entries()) button.classList.toggle('highlighted', at === index)
     if (buttons[index]) menu.setAttribute('aria-activedescendant', buttons[index].id)
   }
-  menu.append(...buttons)
+  let nextButton = 0
+  menu.append(...options.map(item => item.separator ? h('hr', { class: 'menu-divider', role: 'separator' }) : buttons[nextButton++]))
   const layer = anchor?.closest('dialog[open]') || document.body
   layer.append(menu)
+  if (anchor?.hasAttribute('aria-expanded')) anchor.setAttribute('aria-expanded', 'true')
   const rect = anchor?.getBoundingClientRect()
   const x = point?.x ?? rect?.left ?? 8
   const y = point?.y ?? rect?.bottom ?? 8
